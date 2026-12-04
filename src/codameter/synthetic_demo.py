@@ -584,8 +584,8 @@ def peak_dvv(
     - ``second_peak_ratio`` (float): the highest other local maximum of the
       row (an end column counts when it exceeds its one neighbour) divided by
       the peak CC. Near 1 means an ambiguous pick, e.g. a cycle skip. NaN when
-      the row has no other local maximum or is non-finite. Meaningful for a
-      positive peak CC only.
+      the row has no other local maximum, is non-finite, or has a peak CC
+      that is not positive (the ratio has no meaning there).
     """
     edge_guard = int(edge_guard)
     if edge_guard < 0:
@@ -619,7 +619,7 @@ def peak_dvv(
     lmax &= ok[:, None]
     other = np.where(lmax, cc, -np.inf).max(axis=1)
     ratio = np.full(ndays, np.nan)
-    has = np.isfinite(other)
+    has = np.isfinite(other) & (peak > 0)
     ratio[has] = other[has] / peak[has]
     return dvv, peak, {"at_edge": at_edge, "second_peak_ratio": ratio}
 

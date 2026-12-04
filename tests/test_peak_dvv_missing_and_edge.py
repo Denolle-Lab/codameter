@@ -9,6 +9,8 @@ NaN into every later reference, so every later epoch read the same value.
 
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pytest
 from codameter import deviations as D
@@ -180,3 +182,34 @@ def test_peak_dvv_second_peak_ratio():
     assert r[0] == pytest.approx(0.8, abs=1e-3)
     assert np.isnan(r[1]) and np.isnan(r[2])
     assert not flags["at_edge"][2]
+
+
+def test_peak_dvv_second_peak_ratio_nan_for_nonpositive_peak():
+    # A zero peak CC used to give -inf (with a divide-by-zero warning) and a
+    # negative one a ratio above 1; both are NaN now.
+    zero = -np.ones(ES03.size)
+    zero[40], zero[20] = 0.0, -0.5
+    neg = -np.ones(ES03.size)
+    neg[40], neg[20] = -0.2, -0.5
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        _, pk, flags = peak_dvv(ES03, np.vstack([zero, neg]), return_flags=True)
+    np.testing.assert_array_equal(pk, [0.0, -0.2])
+    assert np.isnan(flags["second_peak_ratio"]).all()
+
+
+@pytest.mark.parametrize("name", ["stretching (TS)", "MWCS"])
+@pytest.mark.parametrize("min_frac", [-0.1, 1.5])
+def test_moving_reference_rejects_min_frac_out_of_range(gappy, name, min_frac):
+    s, _, ccfs, _ = gappy
+    with pytest.raises(ValueError, match="min_frac"):
+        D._moving_reference(
+            name,
+            ccfs[:40],
+            s.t,
+            band=BAND,
+            fs=FS,
+            window=WINDOW,
+            ref_days=30,
+            min_frac=min_frac,
+        )

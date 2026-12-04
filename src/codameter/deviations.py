@@ -123,6 +123,8 @@ def _moving_reference(
     fewer than ``ceil(min_frac * ref_days)`` of them have data; a missing day
     is NaN itself. Without gaps this is the plain trailing mean.
     """
+    if not 0.0 <= min_frac <= 1.0:
+        raise ValueError(f"min_frac must lie in [0, 1], got {min_frac}")
     if name == "stretching (TS)":
         out, cc_out = measure_stretching_trailing(
             ccfs,
