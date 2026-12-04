@@ -220,20 +220,55 @@ _BL_BETA = 5.0
 # kernel when band[1] / fs exceeds this ratio. Below it the linear gather is
 # kept bit-identical; at 0.1 the linear bias is still 2-5 %.
 _AUTO_BANDLIMITED_FRAC = 0.05
+# Above this band[1] / fs (0.8 Nyquist) the kernel error grows fast: 0.0044
+# at f/fs 0.40, 0.26 at 0.45. The estimators warn when the band reaches it.
+_BL_MAX_FRAC = 0.4
+# An axis counts as uniform when every sample lies within this fraction of
+# dt of the straight line through its end points (or within the rounding of
+# its own float type, whichever is larger). A position error of 1e-3 dt
+# shifts the phase by at most 2*pi*0.4*1e-3 = 0.0025 rad at 0.8 Nyquist.
+_UNIFORM_RTOL = 1e-3
 
 
 def _uniform_grid(t: np.ndarray) -> tuple[float, float]:
-    """Return ``(t0, dt)`` of a uniformly sampled axis, or raise ValueError."""
-    t = np.asarray(t, float)
+    """Return ``(t0, dt)`` of a uniformly sampled axis, or raise ValueError.
+
+    ``t0`` and ``dt`` are computed in float64. Float32 axes (common for lags
+    read from HDF5, ASDF or zarr) carry rounding of up to about 1e-4 dt per
+    sample; they are accepted and treated as the exact uniform grid.
+    """
+    t_in = np.asarray(t)
+    t = t_in.astype(np.float64)
     if t.ndim != 1 or t.size < 2:
         raise ValueError("band-limited resampling needs a 1-D axis of >= 2 samples")
     dt = (t[-1] - t[0]) / (t.size - 1)
-    if dt <= 0 or not np.allclose(np.diff(t), dt, rtol=0.0, atol=1e-6 * dt):
+    if not np.isfinite(dt) or dt <= 0:
         raise ValueError(
             "band-limited resampling needs a uniformly sampled, increasing "
             "axis; pass interp='linear' for an irregular axis"
         )
+    resid = np.max(np.abs(t - (t[0] + dt * np.arange(t.size))))
+    prec = (
+        4.0 * np.finfo(t_in.dtype).eps * float(np.max(np.abs(t)))
+        if np.issubdtype(t_in.dtype, np.floating)
+        else 0.0
+    )
+    if not resid <= max(_UNIFORM_RTOL * dt, prec):
+        raise ValueError(
+            "band-limited resampling needs a uniformly sampled, increasing "
+            f"axis (largest departure {resid / dt:.2g} dt); pass "
+            "interp='linear' for an irregular axis"
+        )
     return float(t[0]), float(dt)
+
+
+def _is_uniform(t: np.ndarray) -> bool:
+    """True when :func:`_uniform_grid` accepts ``t``."""
+    try:
+        _uniform_grid(t)
+    except ValueError:
+        return False
+    return True
 
 
 @functools.lru_cache(maxsize=1)
@@ -250,13 +285,15 @@ def _kaiser_table() -> tuple[np.ndarray, np.ndarray]:
     return grid, i0(_BL_BETA * arg) / i0(_BL_BETA)
 
 
-def _bandlimited_taps(pos: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
-    """Tap indices and weights for fractional sample positions ``pos``.
+def _bandlimited_taps(
+    pos: np.ndarray, n: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Tap indices, weights and on-grid mask for fractional positions ``pos``.
 
     Positions are clamped to ``[0, n - 1]`` and tap indices to the array, so
     the signal is extended by its end values, the same convention as
-    ``np.interp``. At integer positions the weights are exactly one tap of
-    1.0, so a zero shift returns the input unchanged.
+    ``np.interp``. At integer positions (``exact`` True) the weights are
+    exactly one tap of 1.0, so a zero shift returns the input unchanged.
     """
     pos = np.clip(np.asarray(pos, float), 0.0, n - 1.0)
     # Snap positions within float rounding of a sample onto it.
@@ -275,9 +312,10 @@ def _bandlimited_taps(pos: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
         sinc = (-np.sin(np.pi * mu))[:, None] * ((-1.0) ** k)[None, :] / (np.pi * x)
     w = sinc * (table[iu] * (1.0 - fu) + table[iu + 1] * fu)
     # On-grid queries (mu == 0) take the sample itself, exactly.
-    w[mu == 0.0] = k == 0
+    exact = mu == 0.0
+    w[exact] = k == 0
     idx = np.clip(j0.astype(np.int64)[:, None] + k[None, :], 0, n - 1)
-    return idx, w
+    return idx, w, exact
 
 
 def _bandlimited_operator(tq: np.ndarray, t: np.ndarray):
@@ -285,36 +323,84 @@ def _bandlimited_operator(tq: np.ndarray, t: np.ndarray):
     from scipy.sparse import csr_matrix
 
     t0, dt = _uniform_grid(t)
-    idx, w = _bandlimited_taps((np.asarray(tq, float) - t0) / dt, t.size)
+    idx, w, _ = _bandlimited_taps((np.asarray(tq, float) - t0) / dt, t.size)
     rows = np.repeat(np.arange(idx.shape[0]), idx.shape[1])
-    return csr_matrix((w.ravel(), (rows, idx.ravel())), shape=(idx.shape[0], t.size))
+    op = csr_matrix((w.ravel(), (rows, idx.ravel())), shape=(idx.shape[0], t.size))
+    # Drop the zero weights of on-grid rows, so a NaN in a neighbouring
+    # sample does not leak into an exact query (0 * NaN is NaN).
+    op.eliminate_zeros()
+    return op
 
 
 def interp_bandlimited(tq: np.ndarray, t: np.ndarray, x: np.ndarray) -> np.ndarray:
     """Band-limited counterpart of ``np.interp(tq, t, x)`` on a uniform axis.
 
     ``x`` may be 1-D or a stack ``[..., len(t)]`` resampled along its last
-    axis. Uses a Kaiser-windowed sinc with ``2 * _BL_HALF`` taps (amplitude
-    and delay error below 0.5 % up to 0.8 Nyquist). Queries outside ``t``
-    are clamped to the end samples, as ``np.interp`` does.
+    axis; real or complex. ``t`` must be uniformly sampled (float32 axes are
+    accepted, see :func:`_uniform_grid`). Uses a Kaiser-windowed sinc with
+    ``2 * _BL_HALF`` = 16 taps.
+
+    Accuracy: the complex response error ``|H - 1|`` is below 0.005 up to
+    0.8 Nyquist (f/fs 0.4) for every fractional offset, but grows to 0.26 at
+    f/fs 0.45. Near DC it is about 0.001 (the weights sum to 0.9988-1.0),
+    slightly worse than linear interpolation (0.0005 at f/fs 0.01); the
+    kernel pays off above about 0.05 fs.
+
+    Edges and gaps: queries outside ``t`` are clamped to the end samples, as
+    ``np.interp`` does, and taps that reach past either end (up to 8
+    samples) read the end sample. A query that falls exactly on a sample
+    returns that sample. Any other query reads 16 samples, so one NaN in
+    ``x`` makes up to 16 output samples NaN (``np.interp``: 2).
     """
-    x = np.asarray(x, float)
+    x = np.asarray(x)
+    x = x.astype(np.result_type(x, float), copy=False)
     t0, dt = _uniform_grid(t)
     tq = np.asarray(tq, float)
-    idx, w = _bandlimited_taps((tq.ravel() - t0) / dt, t.size)
+    idx, w, exact = _bandlimited_taps((tq.ravel() - t0) / dt, t.size)
     out = np.einsum("...qk,qk->...q", x[..., idx], w)
+    # On-grid rows become a plain gather, so NaNs nearby cannot reach them.
+    if exact.any():
+        out[..., exact] = x[..., idx[exact, _BL_HALF - 1]]
     return out.reshape(x.shape[:-1] + tq.shape)
 
 
-def _resolve_interp(interp: str, band: tuple[float, float], fs: float) -> str:
-    """Map ``interp`` ('auto' | 'linear' | 'bandlimited') to a concrete kernel."""
+def _resolve_interp(
+    interp: str,
+    band: tuple[float, float],
+    fs: float,
+    t: np.ndarray | None = None,
+) -> str:
+    """Map ``interp`` ('auto' | 'linear' | 'bandlimited') to a concrete kernel.
+
+    Under ``'auto'`` an axis ``t`` that is not uniformly sampled falls back to
+    linear with a ``UserWarning``; an explicit ``'bandlimited'`` raises there
+    instead (in :func:`_uniform_grid`). Band-limited mode warns when
+    ``band[1] / fs`` exceeds 0.4, where the kernel loses accuracy.
+    """
     if interp == "auto":
-        return "bandlimited" if band[1] / fs > _AUTO_BANDLIMITED_FRAC else "linear"
-    if interp not in ("linear", "bandlimited"):
+        mode = "bandlimited" if band[1] / fs > _AUTO_BANDLIMITED_FRAC else "linear"
+        if mode == "bandlimited" and t is not None and not _is_uniform(t):
+            warnings.warn(
+                "interp='auto': the lag axis is not uniformly sampled, so the "
+                "band-limited kernel cannot be used; falling back to linear "
+                "interpolation, which biases dv/v above about 0.1 fs.",
+                stacklevel=3,
+            )
+            mode = "linear"
+    elif interp in ("linear", "bandlimited"):
+        mode = interp
+    else:
         raise ValueError(
             f"interp must be 'auto', 'linear' or 'bandlimited', got {interp!r}"
         )
-    return interp
+    if mode == "bandlimited" and band[1] / fs > _BL_MAX_FRAC:
+        warnings.warn(
+            f"band upper edge {band[1]:g} Hz is {band[1] / fs:.2f} fs, above "
+            f"{_BL_MAX_FRAC:g} fs (0.8 Nyquist) where the band-limited kernel "
+            "is accurate to 0.5 %; expect a dv/v bias of several percent.",
+            stacklevel=3,
+        )
+    return mode
 
 
 def _resample(tq: np.ndarray, t: np.ndarray, x: np.ndarray, interp: str) -> np.ndarray:
@@ -324,6 +410,15 @@ def _resample(tq: np.ndarray, t: np.ndarray, x: np.ndarray, interp: str) -> np.n
     if interp == "bandlimited":
         return interp_bandlimited(tq, t, x)
     raise ValueError(f"interp must be 'linear' or 'bandlimited', got {interp!r}")
+
+
+def _query_axis(t: np.ndarray, interp: str) -> np.ndarray:
+    """Lag axis used to form query points: float64 for the band-limited path.
+
+    The linear path keeps ``t`` as given, so its output is unchanged; the
+    band-limited path avoids rounding the queries back to a float32 axis.
+    """
+    return np.asarray(t, float) if interp == "bandlimited" else t
 
 
 def impose_dvv(
@@ -352,7 +447,7 @@ def impose_dvv(
     first-order accurate). (Before v0.4.0 this function used the epsilon
     convention: positive argument meant coda dilation, i.e. a slowdown.)
     """
-    return _resample(t * (1.0 + dvv), t, ref, interp)
+    return _resample(_query_axis(t, interp) * (1.0 + dvv), t, ref, interp)
 
 
 def impose_dvv_branch(
@@ -377,8 +472,9 @@ def impose_dvv_branch(
     """
     out = np.empty_like(ref)
     causal = t >= 0
-    out[causal] = _resample(t[causal] * (1.0 + dvv_causal), t, ref, interp)
-    out[~causal] = _resample(t[~causal] * (1.0 + dvv_acausal), t, ref, interp)
+    tq = _query_axis(t, interp)
+    out[causal] = _resample(tq[causal] * (1.0 + dvv_causal), t, ref, interp)
+    out[~causal] = _resample(tq[~causal] * (1.0 + dvv_acausal), t, ref, interp)
     return out
 
 
@@ -500,6 +596,7 @@ def _stretch_window(
     window: tuple[float, float],
     eps_max: float,
     branch: str = "both",
+    margin: float = 0.0,
 ) -> tuple[np.ndarray, tuple[float, float]]:
     """Window mask shared by every trial epsilon in a stretching search.
 
@@ -515,11 +612,16 @@ def _stretch_window(
     changing valid-support size cannot spuriously change which epsilon
     looks like the best-correlated one.
 
+    ``margin`` (seconds) is kept free beyond the last query point. The
+    band-limited kernel reads ``_BL_HALF`` samples past it, so the
+    estimators pass ``_BL_HALF * dt`` in that mode; with 0 the linear
+    gather's support is unchanged.
+
     Returns ``(sel, (w0, w1))``: ``sel`` is the boolean mask on ``t``, and
     ``(w0, w1)`` is the (possibly shrunk) window actually used.
     """
     w0, w1 = window
-    tmax = float(np.max(np.abs(t))) if t.size else 0.0
+    tmax = float(np.max(np.abs(t))) - margin if t.size else 0.0
     safe_w1 = min(w1, tmax / (1.0 + eps_max)) if eps_max > -1.0 else w1
     if safe_w1 < w0:
         raise ValueError(
@@ -531,13 +633,35 @@ def _stretch_window(
         warnings.warn(
             f"coda window upper edge {w1:g} shrunk to {safe_w1:.6g} so every "
             f"trial epsilon (|eps| <= {eps_max:g}) stays within the current "
-            "trace's recorded support (t_current = (1+eps)*t); no sample is "
-            "extrapolated. Pass a narrower window or a smaller eps_max to "
+            "trace's recorded support (t_current = (1+eps)*t), including the "
+            "resampling kernel's reach; no sample is extrapolated. Pass a narrower window or a smaller eps_max to "
             "silence this.",
             stacklevel=3,
         )
         w1 = safe_w1
     return _window_mask(t, (w0, w1), branch), (w0, w1)
+
+
+def _stretch_select(
+    t: np.ndarray,
+    window: tuple[float, float],
+    eps_max: float,
+    branch: str,
+    mode: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Window mask and lag values for the estimators' resampling kernel.
+
+    Linear mode is :func:`_stretch_window` and ``t[sel]``, as before.
+    Band-limited mode keeps ``_BL_HALF * dt`` clear of the trace end and
+    returns the window lags in float64, so a float32 axis is not rounded
+    again when the trial positions ``(1 + eps) * t`` are formed.
+    """
+    if mode != "bandlimited":
+        sel, _ = _stretch_window(t, window, eps_max, branch)
+        return sel, t[sel]
+    _, dt = _uniform_grid(t)
+    sel, _ = _stretch_window(t, window, eps_max, branch, margin=_BL_HALF * dt)
+    return sel, np.asarray(t, float)[sel]
 
 
 def _parabolic(y: np.ndarray, i: int) -> float:
@@ -591,14 +715,18 @@ def stretching_cc(
     of :func:`interp_bandlimited`. ``'auto'`` (default) picks band-limited
     when ``band[1] / fs > 0.05`` and linear otherwise. Linear resampling
     over-reads dv/v by 13-34 % at 8-20 Hz with fs 50 Hz and |dv/v| = 0.1 %.
+    The band-limited kernel is accurate up to ``band[1] / fs = 0.4`` (0.8
+    Nyquist) and a warning is raised above that; under ``'auto'`` an
+    irregular lag axis falls back to linear with a warning. In band-limited
+    mode the window keeps 8 extra samples clear of the trace end (see
+    :func:`_stretch_window`).
     """
-    mode = _resolve_interp(interp, band, fs)
+    mode = _resolve_interp(interp, band, fs, t)
     cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
     curf_full = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
     reff = ref if prefiltered else bandpass(ref, fs, *band)
     es = np.linspace(-eps_max, eps_max, n_eps)
-    sel, _ = _stretch_window(t, window, eps_max, branch)
-    tsel = t[sel]
+    sel, tsel = _stretch_select(t, window, eps_max, branch, mode)
 
     refw = reff[sel]
     refw = refw / (np.linalg.norm(refw) + 1e-12)
@@ -779,7 +907,7 @@ def measure_stretching_trailing(
     Returns ``(dvv, cc)`` over the full length of ``cur_mat``; the ``ref_days``
     warm-up epochs are NaN. ``interp`` is as in :func:`stretching_cc`.
     """
-    mode = _resolve_interp(interp, band, fs)
+    mode = _resolve_interp(interp, band, fs, t)
     cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
     ndays, nlag = cur_mat.shape
     dvv = np.full(ndays, np.nan)
@@ -793,8 +921,7 @@ def measure_stretching_trailing(
     refs = (head - tail) / float(ref_days)
     reffs = refs if prefiltered else bandpass(refs, fs, *band)
 
-    sel, _ = _stretch_window(t, window, eps_max, branch)
-    tsel = t[sel]
+    sel, tsel = _stretch_select(t, window, eps_max, branch, mode)
     refw = reffs[:, sel]
     refw = refw / (np.linalg.norm(refw, axis=1, keepdims=True) + 1e-12)
 
@@ -1097,15 +1224,14 @@ def measure_wts(
     ``wts_dvv``). Being a stretching variant it is robust to large dv/v,
     like time-domain TS. ``interp`` is as in :func:`stretching_cc`.
     """
-    mode = _resolve_interp(interp, band, fs)
     cur_mat = np.atleast_2d(cur_mat)
     reg, tt, freqs, _ = _cwt_setup(t, window, band, nfreq)
-    wsel, _ = _stretch_window(tt, window, eps_max, branch="causal")
+    mode = _resolve_interp(interp, band, fs, tt)
+    wsel, ttsel = _stretch_select(tt, window, eps_max, "causal", mode)
     Wref = _morlet_cwt(ref[reg], fs, freqs, w0).real
     refbank = Wref[:, wsel]
     refbank = refbank / (np.linalg.norm(refbank, axis=1, keepdims=True) + 1e-12)
     es = np.linspace(-eps_max, eps_max, n_eps)
-    ttsel = tt[wsel]
     if mode == "bandlimited":
         # One stacked [n_eps * n_win, n_tt] operator, built once for all days.
         op = _bandlimited_operator(np.concatenate([(1.0 + e) * ttsel for e in es]), tt)
@@ -1240,9 +1366,10 @@ def add_clock_drift(
     ``np.interp`` shift.
     """
     out = np.empty_like(ccfs)
+    tq = _query_axis(t, interp)
     for d in range(ccfs.shape[0]):
         tau = drift_s_per_day * max(0, d - onset_day)
-        out[d] = _resample(t - tau, t, ccfs[d], interp)
+        out[d] = _resample(tq - tau, t, ccfs[d], interp)
     return out
 
 
@@ -1293,6 +1420,7 @@ def measure_inversion(
     max_lag_blocks: int = 10,
     smooth: float = 5.0,
     prefiltered: bool = False,
+    interp: str = "auto",
 ) -> np.ndarray:
     """Brenguier et al. (2014)-style joint inversion for a continuous dv/v series.
 
@@ -1301,7 +1429,8 @@ def measure_inversion(
     system ``x_i − x_j = m_ij`` (coherence-weighted, with a smoothness penalty)
     for the per-block series ``x``. Using many references makes the result robust
     to the choice of any single one, and — unlike a moving reference — it
-    preserves the long-term trend.
+    preserves the long-term trend. ``interp`` is passed to
+    :func:`measure_stretching`.
     """
     ndays = ccfs.shape[0]
     edges = np.arange(0, ndays - block_days + 1, block_days)
@@ -1322,6 +1451,7 @@ def measure_inversion(
             eps_max=0.03,
             n_eps=81,
             prefiltered=prefiltered,
+            interp=interp,
         )
         for i in range(j + 1, min(m, j + max_lag_blocks + 1)):
             rows += [eq, eq]

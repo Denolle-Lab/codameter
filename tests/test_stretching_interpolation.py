@@ -28,7 +28,9 @@ import warnings as _warnings_module
 import numpy as np
 import pytest
 from codameter.synthetic_demo import (
+    _BL_HALF,
     Synth,
+    _stretch_select,
     _stretch_window,
     _window_mask,
     bandpass,
@@ -147,7 +149,8 @@ def test_impose_dvv_matches_closed_form_high_frequency(band, window, dvv_true):
 
     Checked two ways: the injected trace is close to the closed-form stretch
     sample by sample, and the band-limited estimator reads it back with
-    |gain - 1| < 0.02. Linear injection gave 0.29-0.83 of the request.
+    |gain - 1| < 0.02. Linear injection gave 0.78x (8-16 Hz) and 0.56x
+    (11.3-20 Hz) of the requested -0.1 %.
     """
     t = np.arange(-1250, 1251) / FS
     freqs, phases = _tones(band, 7)
@@ -275,6 +278,118 @@ def test_trailing_and_wts_accept_interp():
     w_lin = measure_wts(rows[5:], ref, t, nfreq=6, interp="linear", **kw)
     assert np.isfinite(w_bl[0]) and np.isfinite(w_lin[0])
     assert abs(w_bl[0] / dvv - 1.0) <= abs(w_lin[0] / dvv - 1.0) + 0.02
+
+
+def test_float32_lag_axis_is_accepted():
+    """Float32 lags (HDF5, ASDF, zarr) worked with np.interp and must still work.
+
+    Their spacing errors reach about 1e-4 dt, which a 1e-6 dt uniformity
+    check rejected under the default interp.
+    """
+    t = np.arange(-1250, 1251) / FS
+    t32 = t.astype(np.float32)
+    freqs, phases = _tones((8.0, 16.0), 5)
+    ref = _tone_coda(t, freqs, phases)
+    a = impose_dvv(ref, t32, -0.001)
+    b = impose_dvv(ref, t, -0.001)
+    assert np.max(np.abs(a - b)) < 1e-3 * np.max(np.abs(ref))
+    cur = _tone_coda(t * (1.0 - 0.001), freqs, phases)
+    kw = dict(band=(8.0, 16.0), fs=FS, window=(1.0, 6.0))
+    rec32, _ = measure_stretching(cur[None, :], ref, t32, **kw)
+    rec64, _ = measure_stretching(cur[None, :], ref, t, **kw)
+    assert abs(rec32[0] / -0.001 - 1.0) < 0.02
+    assert rec32[0] == pytest.approx(rec64[0], abs=1e-6)
+    long32 = (np.arange(-150000, 150001) / FS).astype(np.float32)  # +/-3000 s
+    assert interp_bandlimited(long32[:5], long32, np.ones(long32.size)).size == 5
+
+
+def test_auto_falls_back_to_linear_on_irregular_axis():
+    t = np.arange(-1250, 1251) / FS
+    t_irr = t + np.random.default_rng(3).uniform(-0.2, 0.2, t.size) / FS
+    freqs, phases = _tones((8.0, 16.0), 6)
+    ref = _tone_coda(t_irr, freqs, phases)
+    cur = _tone_coda(t_irr * 0.999, freqs, phases)
+    kw = dict(band=(8.0, 16.0), fs=FS, window=(1.0, 6.0), n_eps=61)
+    with pytest.warns(UserWarning, match="not uniformly sampled"):
+        _, cc_auto = stretching_cc(cur, ref, t_irr, **kw)
+    _, cc_lin = stretching_cc(cur, ref, t_irr, interp="linear", **kw)
+    assert np.array_equal(cc_auto, cc_lin)
+    with pytest.raises(ValueError, match="uniformly sampled"):
+        stretching_cc(cur, ref, t_irr, interp="bandlimited", **kw)
+
+
+def test_interp_bandlimited_complex_input():
+    t = np.arange(-500, 501) / FS
+    rng = np.random.default_rng(8)
+    xr, xi = rng.standard_normal((2, t.size))
+    q = t * 1.002
+    out = interp_bandlimited(q, t, xr + 1j * xi)
+    assert np.iscomplexobj(out)
+    expect = interp_bandlimited(q, t, xr) + 1j * interp_bandlimited(q, t, xi)
+    assert np.allclose(out, expect, rtol=0, atol=1e-13)
+    assert np.allclose(impose_dvv(xr + 1j * xi, t, 0.002), expect, rtol=0, atol=1e-13)
+
+
+def test_nan_footprint():
+    """On-grid queries stay exact next to a NaN; off-grid ones spread it to 16."""
+    t = np.arange(-500, 501) / FS
+    x = np.random.default_rng(9).standard_normal(t.size)
+    x[600] = np.nan
+    same = impose_dvv(x, t, 0.0)
+    assert np.isnan(same).sum() == 1
+    assert np.array_equal(same[~np.isnan(x)], x[~np.isnan(x)])
+    assert np.isnan(impose_dvv(x, t, 0.001)).sum() <= 2 * _BL_HALF
+    shift = interp_bandlimited(t[:-3] + 3 / FS, t, x)
+    assert np.isnan(shift).sum() == 1
+
+
+def test_bandlimited_window_keeps_kernel_inside_trace():
+    """The 16-tap kernel never reads past the trace end in band-limited mode."""
+    t = np.arange(-500, 501) / FS  # +/-10 s
+    eps_max = 0.06
+    with pytest.warns(UserWarning, match="shrunk"):
+        sel, tsel = _stretch_select(t, (2.0, 9.8), eps_max, "both", "bandlimited")
+    reach = np.max(np.abs(tsel)) * (1.0 + eps_max) + _BL_HALF / FS
+    assert reach <= 10.0 + 1e-9
+    with pytest.warns(UserWarning, match="shrunk"):
+        sel_lin, _ = _stretch_select(t, (2.0, 9.8), eps_max, "both", "linear")
+    assert sel_lin.sum() > sel.sum()
+
+
+def test_bandlimited_warns_above_08_nyquist():
+    t = np.arange(-1250, 1251) / FS
+    freqs, phases = _tones((16.0, 24.0), 1)
+    ref = _tone_coda(t, freqs, phases)
+    with pytest.warns(UserWarning, match="0.8 Nyquist"):
+        measure_stretching(
+            ref[None, :], ref, t, band=(16.0, 24.0), fs=FS, window=(1, 4)
+        )
+
+
+def test_run_pipeline_honours_interp_key():
+    """cfg['interp'] reaches the fixed, moving and inversion stretching paths."""
+    from codameter.deviations import run_pipeline
+
+    t = np.arange(-1000, 1001) / FS
+    freqs, phases = _tones((8.0, 16.0), 4)
+    days = np.arange(80)  # the moving reference needs 45 warm-up days
+    truth = -0.002 * (days > 60)
+    rng = np.random.default_rng(11)
+    ccfs = np.stack(
+        [_tone_coda(t * (1.0 + d), freqs, phases) for d in truth]
+    ) + 0.05 * rng.standard_normal((days.size, t.size))
+    base = dict(
+        estimator="stretching (TS)", band=(8.0, 16.0), window=(1.0, 6.0), stack=1
+    )
+    for ref in ("fixed", "moving", "inversion"):
+        cfg = dict(base, reference=ref, gate=False)
+        auto, _ = run_pipeline(ccfs, t, FS, cfg)
+        lin, _ = run_pipeline(ccfs, t, FS, dict(cfg, interp="linear"))
+        bl, _ = run_pipeline(ccfs, t, FS, dict(cfg, interp="bandlimited"))
+        ok = np.isfinite(auto)
+        assert ok.sum() >= 20, ref
+        assert np.array_equal(auto[ok], bl[ok]), ref
+        assert np.max(np.abs(auto[ok] - lin[ok])) > 1e-6, ref
 
 
 # ---------------------------------------------------------------------------

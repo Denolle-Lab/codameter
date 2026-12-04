@@ -175,6 +175,12 @@ def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05, return_cc=False, prefiltered
     an identical band and only for the estimators whose band usage is that one
     linear filter (stretching, WCC, DTW, MWCS; the wavelet estimators apply no
     such filter, so ``prefiltered`` raises for them).
+
+    The optional key ``cfg["interp"]`` ('auto', the default when absent,
+    'linear' or 'bandlimited') sets the resampling kernel of the
+    stretching-based estimators (stretching, WTS, the joint inversion); see
+    :func:`codameter.synthetic_demo.stretching_cc`. ``'linear'`` reproduces
+    results computed before band-limited resampling existed.
     """
     name = cfg["estimator"]
     band, window, k, ref = cfg["band"], cfg["window"], cfg["stack"], cfg["reference"]
@@ -183,7 +189,12 @@ def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05, return_cc=False, prefiltered
             f"prefiltered=True is only valid for {sorted(_PREFILTER_OK)}, not {name!r}"
         )
     stacked = _trailing_stack(ccfs, k)
-    extra = {"eps_max": eps_max} if name in ("stretching (TS)", "WTS") else {}
+    interp = cfg.get("interp", "auto")
+    extra = (
+        {"eps_max": eps_max, "interp": interp}
+        if name in ("stretching (TS)", "WTS")
+        else {}
+    )
     if prefiltered:
         extra["prefiltered"] = True
 
@@ -200,6 +211,7 @@ def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05, return_cc=False, prefiltered
                 window=window,
                 eps_max=eps_max,
                 prefiltered=prefiltered,
+                interp=interp,
             )
         else:
             dvv = measure(
@@ -237,6 +249,7 @@ def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05, return_cc=False, prefiltered
             window=window,
             block_days=int(k),
             prefiltered=prefiltered,
+            interp=interp,
         )
     else:
         raise ValueError(ref)
