@@ -42,6 +42,7 @@ import functools
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal, overload
 
 import numpy as np
 
@@ -597,6 +598,8 @@ def _stretch_window(
     eps_max: float,
     branch: str = "both",
     margin: float = 0.0,
+    *,
+    min_samples: int = 8,
 ) -> tuple[np.ndarray, tuple[float, float]]:
     """Window mask shared by every trial epsilon in a stretching search.
 
@@ -616,6 +619,13 @@ def _stretch_window(
     band-limited kernel reads ``_BL_HALF`` samples past it, so the
     estimators pass ``_BL_HALF * dt`` in that mode; with 0 the linear
     gather's support is unchanged.
+
+    A window holding fewer than ``min_samples`` samples on the selected
+    ``branch`` raises ``ValueError``: with ``branch="both"`` the samples of
+    both lag signs are counted together, with ``"causal"`` or ``"acausal"``
+    only that side is counted. With one or two samples the normalised
+    correlation is 1 for almost any trial epsilon, so the peak picker would
+    return an arbitrary dv/v at cc = 1 instead of failing.
 
     Returns ``(sel, (w0, w1))``: ``sel`` is the boolean mask on ``t``, and
     ``(w0, w1)`` is the (possibly shrunk) window actually used.
@@ -639,7 +649,16 @@ def _stretch_window(
             stacklevel=3,
         )
         w1 = safe_w1
-    return _window_mask(t, (w0, w1), branch), (w0, w1)
+    sel = _window_mask(t, (w0, w1), branch)
+    n_sel = int(np.count_nonzero(sel))
+    if n_sel < min_samples:
+        raise ValueError(
+            f"coda window ({w0:g}, {w1:g}) on branch {branch!r} holds "
+            f"{n_sel} sample(s), fewer than min_samples={min_samples}; the "
+            "stretching correlation is degenerate (cc = 1 for almost any "
+            "trial epsilon). Widen the window."
+        )
+    return sel, (w0, w1)
 
 
 def _stretch_select(
@@ -788,7 +807,53 @@ def dvv_to_epsilon(dvv):
     return -dvv / (1.0 + dvv)
 
 
-def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def dvv_search_bounds(eps_max: float) -> tuple[float, float]:
+    """The ``(lowest, highest)`` dv/v a stretching grid ``[-eps_max, eps_max]`` can return.
+
+    The map :func:`eps_to_dvv` is not odd, so the bounds are asymmetric: at
+    ``eps_max = 0.03`` they are -2.913 % (``eps = +eps_max``, the last grid
+    column) and +3.093 % (``eps = -eps_max``, column 0). A dv/v at either
+    bound is a grid-edge pick, i.e. the true peak may lie outside the grid.
+    Cut edge picks in epsilon (grid index, see ``peak_dvv(return_flags=True)``),
+    never as ``abs(dv/v) < eps_max``: that test keeps every -2.913 % edge pick
+    and drops every +3.093 % one, which biases the kept set negative.
+    """
+    if not eps_max > 0.0:
+        raise ValueError(f"eps_max must be positive, got {eps_max}")
+    return float(eps_to_dvv(eps_max)), float(eps_to_dvv(-eps_max))
+
+
+@overload
+def peak_dvv(
+    es: np.ndarray,
+    cc: np.ndarray,
+    *,
+    edge_guard: int = ...,
+    return_flags: Literal[False] = ...,
+) -> tuple[np.ndarray, np.ndarray]:
+    ...
+
+
+@overload
+def peak_dvv(
+    es: np.ndarray,
+    cc: np.ndarray,
+    *,
+    edge_guard: int = ...,
+    return_flags: Literal[True],
+) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    ...
+
+
+def peak_dvv(
+    es: np.ndarray,
+    cc: np.ndarray,
+    *,
+    edge_guard: int = 0,
+    return_flags: bool = False,
+) -> (
+    tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]
+):
     """Peak-pick a ``CC(epsilon, time)`` image → (dv/v per time, peak CC).
 
     Returns **physical dv/v** = ``-epsilon / (1 + epsilon)`` at the
@@ -798,12 +863,69 @@ def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     a current waveform that had to be *dilated* to match the reference
     (``epsilon > 0``) means travel times lengthened, i.e. the velocity
     *dropped*. (Before v0.4.0 this returned epsilon itself, labeled dv/v.)
+
+    A row of ``cc`` holding any non-finite value (a missing day, or a NaN
+    reference) returns NaN for both dv/v and the peak CC. Before this was
+    enforced, ``argmax`` of an all-NaN row picked column 0, so a missing day
+    came back as the finite grid-edge value ``eps_to_dvv(-eps_max)``
+    (+6.383 % at ``eps_max = 0.06``).
+
+    **Grid-edge picks.** A peak on the first or last grid column means the
+    true peak may lie outside ``[-eps_max, eps_max]``; its dv/v is a bound,
+    not a measurement. By default (``edge_guard=0``) such picks are returned
+    unchanged. With ``edge_guard = g >= 1`` a peak within ``g`` grid steps of
+    either end (columns ``0 .. g-1`` and ``n-g .. n-1``) returns NaN dv/v;
+    its peak CC is kept. Cut edge picks in epsilon, as here, never as
+    ``abs(dv/v) < eps_max``: the dv/v bounds are asymmetric (-2.913 % and
+    +3.093 % at ``eps_max = 0.03``, see :func:`dvv_search_bounds`), so that
+    test keeps one edge and drops the other.
+
+    With ``return_flags=True`` a third item is returned, a dict of per-row
+    arrays:
+
+    - ``at_edge`` (bool): the peak lies in the guarded columns, or on column
+      0 or ``n-1`` when ``edge_guard=0``. False for non-finite rows.
+    - ``second_peak_ratio`` (float): the highest other local maximum of the
+      row (an end column counts when it exceeds its one neighbour) divided by
+      the peak CC. Near 1 means an ambiguous pick, e.g. a cycle skip. NaN when
+      the row has no other local maximum, is non-finite, or has a peak CC
+      that is not positive (the ratio has no meaning there).
     """
-    cc = np.atleast_2d(cc)
-    idx = np.argmax(cc, axis=1)
+    edge_guard = int(edge_guard)
+    if edge_guard < 0:
+        raise ValueError(f"edge_guard must be >= 0, got {edge_guard}")
+    cc = np.atleast_2d(np.asarray(cc, dtype=float))
+    ndays, n_eps = cc.shape
+    ok = np.isfinite(cc).all(axis=1)
+    idx = np.argmax(np.where(ok[:, None], cc, -np.inf), axis=1)
     de = es[1] - es[0]
-    eps = np.array([es[i] + _parabolic(cc[d], i) * de for d, i in enumerate(idx)])
-    return eps_to_dvv(eps), cc[np.arange(cc.shape[0]), idx]
+    eps = np.full(ndays, np.nan)
+    peak = np.full(ndays, np.nan)
+    for d in np.flatnonzero(ok):
+        i = idx[d]
+        eps[d] = es[i] + _parabolic(cc[d], i) * de
+        peak[d] = cc[d, i]
+    margin = max(edge_guard, 1)
+    at_edge = ok & ((idx < margin) | (idx > n_eps - 1 - margin))
+    if edge_guard > 0:
+        eps[at_edge] = np.nan
+    dvv = eps_to_dvv(eps)
+    if not return_flags:
+        return dvv, peak
+    # Local maxima: interior columns above the left and not below the right
+    # neighbour; end columns above their single neighbour.
+    lmax = np.zeros(cc.shape, dtype=bool)
+    if n_eps >= 2:
+        lmax[:, 1:-1] = (cc[:, 1:-1] > cc[:, :-2]) & (cc[:, 1:-1] >= cc[:, 2:])
+        lmax[:, 0] = cc[:, 0] > cc[:, 1]
+        lmax[:, -1] = cc[:, -1] > cc[:, -2]
+    lmax[np.arange(ndays), idx] = False
+    lmax &= ok[:, None]
+    other = np.where(lmax, cc, -np.inf).max(axis=1)
+    ratio = np.full(ndays, np.nan)
+    has = np.isfinite(other) & (peak > 0)
+    ratio[has] = other[has] / peak[has]
+    return dvv, peak, {"at_edge": at_edge, "second_peak_ratio": ratio}
 
 
 def measure_stretching(
@@ -890,6 +1012,7 @@ def measure_stretching_trailing(
     n_eps: int = 161,
     prefiltered: bool = False,
     interp: str = "auto",
+    min_frac: float = 0.5,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized stretching against a trailing reference (previous ``ref_days``).
 
@@ -906,7 +1029,17 @@ def measure_stretching_trailing(
 
     Returns ``(dvv, cc)`` over the full length of ``cur_mat``; the ``ref_days``
     warm-up epochs are NaN. ``interp`` is as in :func:`stretching_cc`.
+
+    Missing days (rows with any non-finite sample) are skipped: the reference
+    for day d is the mean of the rows in ``[d - ref_days, d)`` that have data,
+    and is NaN when fewer than ``ceil(min_frac * ref_days)`` (at least one)
+    of them do. A missing day itself returns NaN. Without gaps the result is
+    bit-identical to the plain trailing mean. (Before this, one NaN day
+    entered the cumulative sum and made every later reference NaN, and every
+    later epoch came back as the grid-edge value.)
     """
+    if not 0.0 <= min_frac <= 1.0:
+        raise ValueError(f"min_frac must lie in [0, 1], got {min_frac}")
     mode = _resolve_interp(interp, band, fs, t)
     cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
     ndays, nlag = cur_mat.shape
@@ -914,11 +1047,19 @@ def measure_stretching_trailing(
     cc_peak = np.full(ndays, np.nan)
     if ndays <= ref_days:
         return dvv, cc_peak
-    # Trailing reference for day d is the mean of rows [d - ref_days, d).
-    csum = np.cumsum(cur_mat, axis=0, dtype=np.float64)
+    # Trailing reference for day d is the mean of the rows in [d - ref_days, d)
+    # that have data; missing rows contribute zero to the sum and to the count.
+    ok = np.isfinite(cur_mat).all(axis=1)
+    filled = cur_mat if ok.all() else np.where(ok[:, None], cur_mat, 0.0)
+    csum = np.cumsum(filled, axis=0, dtype=np.float64)
+    cnt = np.cumsum(ok, dtype=np.float64)
     head = csum[ref_days - 1 : ndays - 1]
     tail = np.concatenate([np.zeros((1, nlag)), csum[: ndays - ref_days - 1]], axis=0)
-    refs = (head - tail) / float(ref_days)
+    nref = cnt[ref_days - 1 : ndays - 1] - np.concatenate(
+        [[0.0], cnt[: ndays - ref_days - 1]]
+    )
+    refs = (head - tail) / np.maximum(nref, 1.0)[:, None]
+    refs[nref < max(1, int(np.ceil(min_frac * ref_days)))] = np.nan
     reffs = refs if prefiltered else bandpass(refs, fs, *band)
 
     sel, tsel = _stretch_select(t, window, eps_max, branch, mode)
@@ -1647,18 +1788,44 @@ def _boost_fonts(*axes, tick=13.0, label=15.0, title=16.0):
         ax.title.set_size(title)
 
 
-def _trailing_stack(ccfs: np.ndarray, k: int) -> np.ndarray:
+def _trailing_stack(ccfs: np.ndarray, k: int, min_frac: float = 0.5) -> np.ndarray:
+    """Trailing mean of the last ``k`` days, skipping missing (NaN) days.
+
+    Day d averages the rows in ``[d - k + 1, d]`` that have data (rows with
+    any non-finite sample are missing). The window is shorter at the start
+    of the series. Day d is NaN when fewer than ``ceil(min_frac * w)`` (at
+    least one) of the ``w = min(d + 1, k)`` rows in its window have data, so
+    a stack never reaches back across a long gap with a single day. Without
+    gaps the result is bit-identical to the plain trailing mean. (Before
+    this, one NaN day entered the cumulative sum and made every later stack
+    NaN.)
+    """
+    if not 0.0 <= min_frac <= 1.0:
+        raise ValueError(f"min_frac must lie in [0, 1], got {min_frac}")
+    ok = np.isfinite(ccfs).all(axis=1)
     if k <= 1:
-        return ccfs
-    # Trailing mean of the last k days (shorter at the start), as a difference
-    # of float64 cumulative sums: O(ndays * nlag) instead of O(ndays * k * nlag).
+        # No stacking: the input itself, with a partly non-finite row made
+        # all-NaN like any other missing day.
+        if ok.all():
+            return ccfs
+        out = np.array(ccfs, dtype=np.result_type(ccfs, np.float64))
+        out[~ok] = np.nan
+        return out
+    # Trailing mean as a difference of float64 cumulative sums:
+    # O(ndays * nlag) instead of O(ndays * k * nlag).
     ndays = ccfs.shape[0]
-    csum = np.cumsum(ccfs, axis=0, dtype=np.float64)
+    filled = ccfs if ok.all() else np.where(ok[:, None], ccfs, 0.0)
+    csum = np.cumsum(filled, axis=0, dtype=np.float64)
     out = np.empty_like(csum)
     out[:k] = csum[:k]
     np.subtract(csum[k:], csum[:-k], out=out[k:])  # window sum over [d-k+1, d]
-    counts = np.minimum(np.arange(1, ndays + 1), k).astype(np.float64)
-    out /= counts[:, None]
+    cnt = np.cumsum(ok, dtype=np.float64)
+    counts = cnt.copy()
+    counts[k:] -= cnt[:-k]  # rows with data in [d-k+1, d]
+    out /= np.maximum(counts, 1.0)[:, None]
+    window = np.minimum(np.arange(1, ndays + 1), k)
+    need = np.maximum(1, np.ceil(min_frac * window))
+    out[counts < need] = np.nan
     return out
 
 
@@ -1678,6 +1845,7 @@ def coda_window_from_envelope(
     floor_window: tuple[float, float] = (40.0, 50.0),
     persist_s: float = 3.0,
     smooth_s: float = 1.5,
+    min_cycles: float = 3.0,
 ) -> tuple[float, float]:
     """Pick the coda window automatically: track the envelope, stop where it flattens.
 
@@ -1696,13 +1864,47 @@ def coda_window_from_envelope(
     :func:`make_freqdep_coda`), so this returns a *shorter* window at high
     frequency and a *longer* one at low frequency without being told the band
     in advance -- it discovers the covariation from the data.
+
+    The smoothed envelope is a ``mode="same"`` boxcar of ``n`` samples
+    (``n = max(1, int(smooth_s * fs))``), so its last ``(n - 1) // 2``
+    samples (about ``smooth_s / 2`` seconds) roll off against the zero
+    padding. Those samples are excluded from the floor estimate. ``ValueError`` is
+    raised when ``floor_window`` does not overlap the remaining positive-lag
+    support (for example the default ``(40, 50)`` on a trace with a 25 s max
+    lag); pass a ``floor_window`` inside the trace instead.
+
+    The returned window spans at least ``min_cycles`` periods of ``band[0]``.
+    When the envelope already sits on the floor at ``t_start`` (short,
+    strongly attenuated high-frequency coda), the window end is pushed to
+    ``t_start + min_cycles / band[0]`` with a ``UserWarning``. ``ValueError``
+    is raised if that end lies past the trace's max lag. ``ValueError`` is
+    also raised when ``band[0]`` or ``min_cycles`` is not positive, since
+    either would disable that guard.
     """
+    if not band[0] > 0:
+        raise ValueError(f"band[0] must be positive, got {band[0]!r} Hz")
+    if not min_cycles > 0:
+        raise ValueError(f"min_cycles must be positive, got {min_cycles!r}")
     bp = bandpass(ref, fs, *band)
     env = _envelope(bp, fs, smooth_s=smooth_s)
     pos = t >= 0
     tp, envp = t[pos], env[pos]
-    fmask = (tp >= floor_window[0]) & (tp <= floor_window[1])
-    floor = np.median(envp[fmask]) if fmask.any() else envp[-1]
+    t_max = float(tp[-1])
+    # mode="same" boxcar of n samples (as in _envelope): the last (n - 1) // 2
+    # output samples see the zero padding past the trace end.
+    n_edge = (max(1, int(smooth_s * fs)) - 1) // 2
+    unpadded = np.arange(tp.size) < tp.size - n_edge
+    t_floor_max = t_max - n_edge / fs
+    fmask = (tp >= floor_window[0]) & (tp <= floor_window[1]) & unpadded
+    if not fmask.any():
+        raise ValueError(
+            f"floor_window {tuple(floor_window)} does not overlap the "
+            f"positive-lag support of the trace (max lag {t_max:g} s; the last "
+            f"{t_max - t_floor_max:g} s are excluded because the "
+            f"smooth_s={smooth_s:g} s envelope rolls off there). Pass a "
+            f"floor_window inside (0, {t_floor_max:g}] s."
+        )
+    floor = np.median(envp[fmask])
     flat = envp <= floor_factor * floor
     persist_n = max(1, int(persist_s * fs))
     sustained = (
@@ -1711,7 +1913,23 @@ def coda_window_from_envelope(
     )
     tsus = tp[: len(sustained)]
     candidates = np.where((tsus >= t_start) & sustained)[0]
-    t_end = float(tsus[candidates[0]]) if len(candidates) else float(tp[-1])
+    t_end = float(tsus[candidates[0]]) if len(candidates) else t_max
+    t_min_end = t_start + min_cycles / band[0]
+    if t_end < t_min_end:
+        if t_min_end > t_max:
+            raise ValueError(
+                f"a window of min_cycles={min_cycles:g} periods of "
+                f"{band[0]:g} Hz from t_start={t_start:g} s ends at "
+                f"{t_min_end:g} s, past the trace's max lag {t_max:g} s."
+            )
+        warnings.warn(
+            f"envelope of band {tuple(band)} Hz reaches the noise floor at "
+            f"{t_end:g} s, before t_start + min_cycles / band[0] = "
+            f"{t_min_end:g} s; window end set to {t_min_end:g} s. The coda "
+            "may have decayed before t_start: check the cc values.",
+            stacklevel=2,
+        )
+        t_end = t_min_end
     return t_start, t_end
 
 
