@@ -7,6 +7,7 @@ These tests pin the trailing-baseline behaviour.
 """
 from __future__ import annotations
 
+import json
 import warnings
 
 import numpy as np
@@ -98,9 +99,72 @@ class TestTransientSegments:
         with pytest.warns(UserWarning, match="lag-1 autocorrelation outside"):
             transient_segments(_ar1(rng, 0.8, N_SAMPLES))
 
+    @pytest.mark.parametrize("onset", [292, 876])
+    def test_early_step_detected_with_correct_sign(self, onset):
+        """A step in the first third of a long record is found at its onset.
+
+        Samples with a short history used to be scored against the median
+        of the whole series, which a step past mid-record sets to the
+        post-step level. The start of the record was then flagged with the
+        wrong sign and the step itself was never tested.
+        """
+        rng = np.random.default_rng(9)
+        for _ in range(20):
+            x = rng.standard_normal(2920)
+            x[onset:] -= 10.0
+            segs = transient_segments(x)
+            assert len(segs) == 1
+            assert segs[0].sign == -1
+            assert abs(segs[0].onset_index - onset) <= 1
+            assert segs[0].end_index >= 2917
+
+    def test_short_history_is_not_scored(self):
+        """A step at sample 15 is reported from sample 22, never at 0."""
+        rng = np.random.default_rng(10)
+        for _ in range(20):
+            x = rng.standard_normal(N_SAMPLES)
+            x[15:] += 10.0
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                segs = transient_segments(x)
+            assert len(segs) == 1
+            assert segs[0].sign == 1
+            assert segs[0].onset_index == 22
+
+    def test_nan_inside_box_does_not_split_it(self):
+        rng = np.random.default_rng(11)
+        for _ in range(20):
+            x = rng.standard_normal(N_SAMPLES)
+            x[ONSET : ONSET + 60] += 10.0
+            x[ONSET + 30] = np.nan
+            segs = transient_segments(x)
+            assert len(segs) == 1
+            assert abs(segs[0].onset_index - ONSET) <= 1
+            assert segs[0].end_index >= ONSET + 58
+
+    def test_moderate_step_is_one_segment(self):
+        """A 5 sigma step is not split at each sample that dips inside."""
+        rng = np.random.default_rng(12)
+        n_segments = []
+        for _ in range(100):
+            x = rng.standard_normal(N_SAMPLES)
+            x[ONSET:] += 5.0
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                n_segments.append(len(transient_segments(x)))
+        counts = np.bincount(n_segments, minlength=3)
+        # Rerun at seed 12: 5 missed, 93 single, 2 split in two.
+        assert counts[1] >= 90
+        assert max(n_segments) <= 2
+
     def test_negative_guard_rejected(self):
         with pytest.raises(ValueError, match="guard"):
             transient_segments(np.zeros(100), guard=-1)
+
+    @pytest.mark.parametrize("guard", [2.5, True])
+    def test_non_integer_guard_rejected(self, guard):
+        with pytest.raises(TypeError, match="guard"):
+            transient_segments(np.zeros(100), guard=guard)
 
 
 class TestDetectAnomalies:
@@ -117,6 +181,24 @@ class TestDetectAnomalies:
         assert report.metadata["baseline"] == "trailing_median_mad"
         assert abs(report.metadata["residual_lag1_autocorr"]) < 0.3
 
+    def test_metadata_reaches_json(self):
+        rng = np.random.default_rng(13)
+        x = rng.standard_normal(N_SAMPLES)
+        x[ONSET : ONSET + 30] += 10.0
+        d = detect_anomalies(x, n_fitted=2).to_dict()
+        meta = json.loads(json.dumps(d, allow_nan=False))["metadata"]
+        assert meta["guard"] == 7
+        assert meta["n_fitted"] == 2
+        assert meta["baseline"] == "trailing_median_mad"
+        assert isinstance(d["metadata"]["residual_lag1_autocorr"], float)
+        assert not isinstance(d["metadata"]["residual_lag1_autocorr"], np.floating)
+
+    def test_correlation_warning_points_at_caller(self):
+        rng = np.random.default_rng(14)
+        with pytest.warns(UserWarning, match="lag-1") as record:
+            detect_anomalies(_ar1(rng, 0.8, N_SAMPLES))
+        assert record[0].filename == __file__
+
 
 class TestLjungBox:
     def test_n_fitted_reduces_degrees_of_freedom(self):
@@ -132,6 +214,13 @@ class TestLjungBox:
     @pytest.mark.parametrize("n_fitted", [-1, 20, 25])
     def test_invalid_n_fitted_rejected(self, n_fitted):
         with pytest.raises(ValueError, match="n_fitted"):
+            ljung_box_test(
+                np.random.default_rng(8).standard_normal(400), n_fitted=n_fitted
+            )
+
+    @pytest.mark.parametrize("n_fitted", [1.5, True])
+    def test_non_integer_n_fitted_rejected(self, n_fitted):
+        with pytest.raises(TypeError, match="n_fitted"):
             ljung_box_test(
                 np.random.default_rng(8).standard_normal(400), n_fitted=n_fitted
             )

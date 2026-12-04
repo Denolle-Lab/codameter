@@ -11,9 +11,10 @@ Two complementary tests are run:
    threshold (default 3 sigma) for a minimum duration (default 7 samples).
    The baseline is the median of the previous ``rolling_window`` samples,
    with a MAD scale, and it stops ``guard`` samples before the sample
-   under test. Samples inside a detected segment are left out of later
-   baselines. Each segment is summarised by onset time, amplitude, and
-   duration.
+   under test. A segment closes when most of the next ``min_length``
+   samples are back inside the threshold. Samples inside a detected
+   segment are left out of later baselines. Each segment is summarised by
+   onset time, amplitude, and duration.
 
 Outputs are bundled in :class:`AnomalyReport`, which also records the
 overall p-value and the count of detected transient segments.
@@ -27,6 +28,8 @@ References
 """
 from __future__ import annotations
 
+import math
+import operator
 import warnings
 from dataclasses import dataclass, field
 from typing import Any
@@ -40,9 +43,18 @@ _MAD_TO_SIGMA = 1.4826
 
 #: Lag-1 residual autocorrelation above which :func:`transient_segments`
 #: warns that a fixed z threshold over-flags. With the defaults, 600-sample
-#: AR(1) series with no transient are flagged in 1 of 200 draws at
-#: phi = 0.5 and in 108 of 200 draws at phi = 0.8.
+#: AR(1) series with no transient are flagged in 2 of 200 draws at
+#: phi = 0.5 and in 115 of 200 draws at phi = 0.8 (seed 12345).
 LAG1_AUTOCORR_WARN = 0.3
+
+
+def _json_value(v: Any) -> Any:
+    """``v`` as a JSON-native value: numpy scalars to Python, NaN to None."""
+    if isinstance(v, np.generic):
+        v = v.item()
+    if isinstance(v, float) and not math.isfinite(v):
+        return None
+    return v
 
 
 @dataclass
@@ -97,6 +109,7 @@ class AnomalyReport:
                 }
                 for t in self.transients
             ],
+            "metadata": {k: _json_value(v) for k, v in self.metadata.items()},
         }
 
 
@@ -132,6 +145,7 @@ def ljung_box_test(
     -------
     (Q, pvalue)
     """
+    n_fitted = _as_count("n_fitted", n_fitted)
     if not 0 <= n_fitted < n_lags:
         raise ValueError(
             f"n_fitted must satisfy 0 <= n_fitted < n_lags ({n_lags}); "
@@ -204,14 +218,14 @@ def _trailing_baseline(
     window: int,
     guard: int,
     min_periods: int,
-    fallback: tuple[float, float],
+    fallback_scale: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Trailing median and MAD-sigma for every sample of ``x``.
 
     The baseline of sample ``k`` is built from the last ``window`` samples
     with ``clean`` True and index ``<= k - guard - 1``. Where fewer than
-    ``min_periods`` such samples exist, ``fallback`` is used. A zero MAD
-    is replaced by the fallback scale.
+    ``min_periods`` such samples exist, the median and scale are NaN and
+    the sample is not scored. A zero MAD is replaced by ``fallback_scale``.
     """
     n = len(x)
     idx = np.flatnonzero(clean)
@@ -234,12 +248,12 @@ def _trailing_baseline(
         )
     # Number of clean samples with index <= k - guard - 1.
     count = np.searchsorted(idx, np.arange(n) - guard, side="left")
-    med = np.full(n, fallback[0])
-    scale = np.full(n, fallback[1])
+    med = np.full(n, np.nan)
+    scale = np.full(n, np.nan)
     ok = count >= min_periods
     med[ok] = med_c[count[ok] - 1]
     scale[ok] = sc_c[count[ok] - 1]
-    scale[~(scale > 0)] = fallback[1]
+    scale[ok & ~(scale > 0)] = fallback_scale
     return med, scale
 
 
@@ -259,7 +273,7 @@ def _lag1_autocorr(x: np.ndarray) -> float:
         return 0.0
     pair = ok[1:] & ok[:-1]
     num = float(np.dot(d[1:][pair], d[:-1][pair]))
-    return num / var * ok.sum() / max(int(pair.sum()), 1)
+    return float(num / var * ok.sum() / max(int(pair.sum()), 1))
 
 
 def _background(r: np.ndarray, segments: list[TransientSegment]) -> np.ndarray:
@@ -270,60 +284,58 @@ def _background(r: np.ndarray, segments: list[TransientSegment]) -> np.ndarray:
     return bg
 
 
-def transient_segments(
-    residuals: np.ndarray | pd.Series,
+def _as_count(name: str, value: Any) -> int:
+    """``value`` as a Python int; floats and bools are rejected."""
+    if isinstance(value, bool | np.bool_):
+        raise TypeError(f"{name} must be an integer; got {value!r}")
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be an integer; got {value!r}") from None
+
+
+def _warn_if_correlated(rho1: float, stacklevel: int) -> None:
+    """Warn when the background lag-1 autocorrelation is above the limit."""
+    if rho1 > LAG1_AUTOCORR_WARN:
+        warnings.warn(
+            f"Residual lag-1 autocorrelation outside the detected segments "
+            f"is {rho1:.2f}, above {LAG1_AUTOCORR_WARN}. The fixed z "
+            "threshold assumes roughly independent samples and over-flags "
+            "transients in correlated residuals. Treat the segments as "
+            "candidates and calibrate the threshold on pre-event residuals.",
+            UserWarning,
+            stacklevel=stacklevel + 1,
+        )
+
+
+def _find_segments(
+    r: np.ndarray,
     *,
-    z_threshold: float = 3.0,
-    min_length: int = 7,
-    rolling_window: int = 30,
-    timestamps: pd.DatetimeIndex | None = None,
-    guard: int | None = None,
-) -> list[TransientSegment]:
-    """Find contiguous excursions above ``z_threshold`` lasting at least
-    ``min_length`` samples.
+    z_threshold: float,
+    min_length: int,
+    rolling_window: int,
+    timestamps: pd.DatetimeIndex | None,
+    guard: int | None,
+) -> tuple[list[TransientSegment], int, float]:
+    """Segments, the guard used and the background lag-1 autocorrelation.
 
-    Each sample is scored against a trailing robust baseline: the median
-    of the last ``rolling_window`` samples that end ``guard`` samples
-    before it, with sigma = 1.4826 * MAD. A segment opens at the first
-    sample with ``|z| >= z_threshold``. Its baseline is then frozen, and
-    the segment runs while the residual stays ``z_threshold`` sigma away
-    from that frozen baseline. Samples of a kept segment are left out of
-    every later baseline, so the return to the pre-event level after a box
-    is not flagged as a second, opposite transient. A permanent step is
-    reported as one segment that runs to the end of the series. Samples
-    with too short a history are scored against the median and MAD of
-    the whole series.
-
-    The threshold assumes roughly independent samples. If the lag-1
-    autocorrelation of the residual outside the detected segments exceeds
-    :data:`LAG1_AUTOCORR_WARN`, a ``UserWarning`` is issued: fixed
-    thresholds then over-flag, and the segments should be treated as
-    candidates and the threshold calibrated on pre-event residuals.
-
-    Each excursion is summarised as a :class:`TransientSegment`. Adjacent
-    segments of the same sign are not merged (their boundaries are kept as
-    detected); merging is left to the user since it depends on the physical
-    process being attributed.
-
-    Parameters
-    ----------
-    guard
-        Gap, in samples, between the sample under test and the end of its
-        baseline window. Defaults to ``min_length``, so that any shift
-        lasting ``min_length`` samples is tested against a baseline it
-        has not entered.
+    See :func:`transient_segments` for the algorithm. Issues no warning.
     """
-    r = np.asarray(residuals, dtype=float)
-    if guard is None:
-        guard = min_length
+    min_length = _as_count("min_length", min_length)
+    rolling_window = _as_count("rolling_window", rolling_window)
+    guard = min_length if guard is None else _as_count("guard", guard)
+    if min_length < 1:
+        raise ValueError(f"min_length must be >= 1; got {min_length}")
     if guard < 0:
         raise ValueError(f"guard must be >= 0; got {guard}")
     if rolling_window < 2:
         raise ValueError(f"rolling_window must be >= 2; got {rolling_window}")
     min_periods = max(rolling_window // 2, 2)
 
-    fallback = _robust_location_scale(r)
+    fallback_scale = _robust_location_scale(r)[1]
     clean = np.isfinite(r)
+    finite = np.flatnonzero(clean)
+    n_finite = len(finite)
     n = len(r)
 
     def baseline() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -333,7 +345,7 @@ def transient_segments(
             window=rolling_window,
             guard=guard,
             min_periods=min_periods,
-            fallback=fallback,
+            fallback_scale=fallback_scale,
         )
         with np.errstate(invalid="ignore"):
             above = np.abs(r - med) / scale >= z_threshold
@@ -347,39 +359,117 @@ def transient_segments(
             i += 1
             continue
         m0, s0 = med[i], scale[i]
-        j = i + 1
-        while j < n and np.abs(r[j] - m0) / s0 >= z_threshold:
-            j += 1
-        if j - i >= min_length:
-            sub = r[i:j]
-            zsub = (sub - m0) / s0
-            i_peak = int(np.argmax(np.abs(zsub)))
-            seg = TransientSegment(
+        sgn = 1.0 if r[i] > m0 else -1.0
+        # Walk the finite samples from the onset; NaN samples are skipped.
+        # A sample beyond the threshold on the side of the onset extends
+        # the segment. The first min_length finite samples must all be
+        # beyond. After that, at a sample that is not, the segment
+        # continues only if most of the next min_length finite samples,
+        # that one included, are beyond.
+        p = int(np.searchsorted(finite, i))
+        last = int(i)
+        n_beyond = 0
+        while p < n_finite:
+            k = finite[p]
+            if sgn * (r[k] - m0) / s0 >= z_threshold:
+                last = int(k)
+                n_beyond += 1
+            elif n_beyond < min_length:
+                break
+            else:
+                ahead = r[finite[p : p + min_length]]
+                n_ahead = int(np.count_nonzero(sgn * (ahead - m0) / s0 >= z_threshold))
+                if 2 * n_ahead <= len(ahead):
+                    break
+            p += 1
+        if n_beyond < min_length:
+            i += 1
+            continue
+        sub = r[i : last + 1]
+        zsub = (sub - m0) / s0
+        i_peak = int(np.nanargmax(sgn * zsub))
+        segments.append(
+            TransientSegment(
                 onset_index=i,
-                end_index=j - 1,
+                end_index=last,
                 onset_time=(timestamps[i] if timestamps is not None else None),
-                end_time=(timestamps[j - 1] if timestamps is not None else None),
-                duration_samples=int(j - i),
+                end_time=(timestamps[last] if timestamps is not None else None),
+                duration_samples=int(last - i + 1),
                 peak_amplitude=float(sub[i_peak]),
                 peak_zscore=float(zsub[i_peak]),
-                sign=int(np.sign(zsub[i_peak])),
+                sign=int(sgn),
             )
-            segments.append(seg)
-            clean[i:j] = False
-            med, scale, above = baseline()
-        i = j
+        )
+        clean[i : last + 1] = False
+        med, scale, above = baseline()
+        i = last + 1
 
     rho1 = _lag1_autocorr(_background(r, segments))
-    if rho1 > LAG1_AUTOCORR_WARN:
-        warnings.warn(
-            f"Residual lag-1 autocorrelation outside the detected segments "
-            f"is {rho1:.2f}, above {LAG1_AUTOCORR_WARN}. The fixed z "
-            "threshold assumes roughly independent samples and over-flags "
-            "transients in correlated residuals. Treat the segments as "
-            "candidates and calibrate the threshold on pre-event residuals.",
-            UserWarning,
-            stacklevel=2,
-        )
+    return segments, guard, rho1
+
+
+def transient_segments(
+    residuals: np.ndarray | pd.Series,
+    *,
+    z_threshold: float = 3.0,
+    min_length: int = 7,
+    rolling_window: int = 30,
+    timestamps: pd.DatetimeIndex | None = None,
+    guard: int | None = None,
+) -> list[TransientSegment]:
+    """Find excursions beyond ``z_threshold`` lasting at least
+    ``min_length`` samples.
+
+    Each sample is scored against a trailing robust baseline: the median
+    of the last ``rolling_window`` samples that end ``guard`` samples
+    before it, with sigma = 1.4826 * MAD. A candidate opens at the first
+    sample with ``|z| >= z_threshold``. Its baseline is then frozen, and
+    it becomes a segment once ``min_length`` samples in a row lie
+    ``z_threshold`` sigma from that baseline on the same side. The segment
+    then closes only after ``min_length`` samples in a row fall back
+    inside the threshold (or cross to the other side); it ends at the last
+    sample beyond the threshold, so short dips do not split one event into
+    several. NaN samples are skipped: they neither open, extend nor close
+    a segment. Samples of a kept segment are left out of every later
+    baseline, so the return to the pre-event level after a box is not
+    flagged as a second, opposite transient. A permanent step is reported
+    as one segment that runs to the end of the series.
+
+    A sample is scored only when at least ``max(rolling_window // 2, 2)``
+    finite samples (15 with the defaults) precede it by more than
+    ``guard`` samples. With the defaults the first 22 samples of a gap-free
+    series are never scored. A transient that starts there is reported
+    from the first scored sample; one that starts before sample 15 fills
+    the first baseline and is not detected.
+
+    The threshold assumes roughly independent samples. If the lag-1
+    autocorrelation of the residual outside the detected segments exceeds
+    :data:`LAG1_AUTOCORR_WARN`, a ``UserWarning`` is issued: fixed
+    thresholds then over-flag, and the segments should be treated as
+    candidates and the threshold calibrated on pre-event residuals.
+
+    Each excursion is summarised as a :class:`TransientSegment`. Separate
+    segments of the same sign are not merged; merging is left to the user
+    since it depends on the physical process being attributed.
+
+    Parameters
+    ----------
+    guard
+        Gap, in samples, between the sample under test and the end of its
+        baseline window. Defaults to ``min_length``, so that any shift
+        lasting ``min_length`` samples is tested against a baseline it
+        has not entered.
+    """
+    r = np.asarray(residuals, dtype=float)
+    segments, _, rho1 = _find_segments(
+        r,
+        z_threshold=z_threshold,
+        min_length=min_length,
+        rolling_window=rolling_window,
+        timestamps=timestamps,
+        guard=guard,
+    )
+    _warn_if_correlated(rho1, stacklevel=2)
     return segments
 
 
@@ -418,10 +508,8 @@ def detect_anomalies(
         r = np.asarray(residuals, dtype=float)
 
     r = np.asarray(r, dtype=float)
-    if guard is None:
-        guard = min_transient_length
     Q, p = ljung_box_test(r, n_lags=n_lags, n_fitted=n_fitted)
-    segments = transient_segments(
+    segments, guard, rho1 = _find_segments(
         r,
         z_threshold=z_threshold,
         min_length=min_transient_length,
@@ -429,6 +517,7 @@ def detect_anomalies(
         timestamps=ts,
         guard=guard,
     )
+    _warn_if_correlated(rho1, stacklevel=2)
     report = AnomalyReport(
         whiteness_pvalue=p,
         whiteness_lags=n_lags,
@@ -443,7 +532,7 @@ def detect_anomalies(
             "guard": guard,
             "baseline": "trailing_median_mad",
             "n_fitted": n_fitted,
-            "residual_lag1_autocorr": _lag1_autocorr(_background(r, segments)),
+            "residual_lag1_autocorr": rho1,
         },
     )
     return report

@@ -136,10 +136,27 @@ conventional in the example configs).
 `anomaly.detection.transient_segments` flags runs of at least 7 samples
 beyond 3 sigma of a trailing median/MAD baseline. The threshold is fixed.
 It holds for white residuals: no segment in 200 white-noise series of
-600 samples. It over-flags correlated residuals: 600-sample AR(1) series
-with no transient are flagged in 1 of 200 draws at phi 0.5 and in 108 of
-200 at phi 0.8. The detector warns when the lag-1 autocorrelation outside
-the detected segments exceeds 0.3. It does not yet calibrate the
-threshold empirically, for example by a block bootstrap of pre-event
-residuals. Until it does, treat segments from correlated residuals as
-candidates.
+600 or 2920 samples. It over-flags correlated residuals: 600-sample AR(1)
+series with no transient are flagged in 2 of 200 draws at phi 0.5 and in
+115 of 200 at phi 0.8 (seed 12345). The centred detector it replaced
+flagged none of these, because it could not detect anything. Daily dv/v
+residuals are often this correlated, so a default Phase 5 run on them
+will report noise as transients, with only the warning to say so. The
+detector warns when the lag-1 autocorrelation outside the detected
+segments exceeds 0.3. It does not yet calibrate the threshold
+empirically, for example by a block bootstrap of pre-event residuals.
+Until it does, treat segments from correlated residuals as candidates.
+
+## Phase 5 cannot test the first samples of a record
+
+`transient_segments` needs 15 samples of history (`rolling_window // 2`)
+that end `guard` samples (7) before the sample under test, so the first
+22 samples of a gap-free series are not scored. A transient that starts
+between samples 15 and 22 is reported from sample 22. One that starts
+before sample 15 fills the first baseline and is taken as the reference
+level: a step there is not detected, and the end of a box there is
+reported as a transient of the opposite sign that runs to the end of the
+record.
+
+A 5 sigma step mid-record is still missed in 3 to 5 % of draws and split
+in two in 2 to 4 % (seed 12, 100 draws; seed 2026, 200 draws).

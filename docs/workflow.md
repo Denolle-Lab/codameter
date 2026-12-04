@@ -115,7 +115,8 @@ v0.2.
 detection, and a structured anomaly report. A transient is a run of at
 least 7 samples more than 3 sigma from a trailing baseline: the median of
 the previous 30 samples, with a MAD scale, ending 7 samples before the
-sample under test. A warning is issued when the residual lag-1
+sample under test. The segment closes when most of the next 7 samples
+are back inside 3 sigma; the first 22 samples are not scored. A warning is issued when the residual lag-1
 autocorrelation outside the detected segments exceeds 0.3, because the
 fixed threshold then over-flags.
 
