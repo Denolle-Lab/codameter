@@ -356,6 +356,8 @@ def _stretch_window(
     window: tuple[float, float],
     eps_max: float,
     branch: str = "both",
+    *,
+    min_samples: int = 8,
 ) -> tuple[np.ndarray, tuple[float, float]]:
     """Window mask shared by every trial epsilon in a stretching search.
 
@@ -370,6 +372,11 @@ def _stretch_window(
     trial candidate is evaluated against an identical sample count -- a
     changing valid-support size cannot spuriously change which epsilon
     looks like the best-correlated one.
+
+    A window holding fewer than ``min_samples`` samples (both branches
+    counted) raises ``ValueError``. With one or two samples the normalised
+    correlation is 1 for almost any trial epsilon, so the peak picker would
+    return an arbitrary dv/v at cc = 1 instead of failing.
 
     Returns ``(sel, (w0, w1))``: ``sel`` is the boolean mask on ``t``, and
     ``(w0, w1)`` is the (possibly shrunk) window actually used.
@@ -393,7 +400,16 @@ def _stretch_window(
             stacklevel=3,
         )
         w1 = safe_w1
-    return _window_mask(t, (w0, w1), branch), (w0, w1)
+    sel = _window_mask(t, (w0, w1), branch)
+    n_sel = int(np.count_nonzero(sel))
+    if n_sel < min_samples:
+        raise ValueError(
+            f"coda window ({w0:g}, {w1:g}) on branch {branch!r} holds "
+            f"{n_sel} sample(s), fewer than min_samples={min_samples}; the "
+            "stretching correlation is degenerate (cc = 1 for almost any "
+            "trial epsilon). Widen the window."
+        )
+    return sel, (w0, w1)
 
 
 def _parabolic(y: np.ndarray, i: int) -> float:
@@ -1364,6 +1380,7 @@ def coda_window_from_envelope(
     floor_window: tuple[float, float] = (40.0, 50.0),
     persist_s: float = 3.0,
     smooth_s: float = 1.5,
+    min_cycles: float = 3.0,
 ) -> tuple[float, float]:
     """Pick the coda window automatically: track the envelope, stop where it flattens.
 
@@ -1382,13 +1399,37 @@ def coda_window_from_envelope(
     :func:`make_freqdep_coda`), so this returns a *shorter* window at high
     frequency and a *longer* one at low frequency without being told the band
     in advance -- it discovers the covariation from the data.
+
+    The smoothed envelope is a ``mode="same"`` boxcar of width ``smooth_s``,
+    so its last ``smooth_s / 2`` seconds roll off against the zero padding.
+    That stretch is excluded from the floor estimate. ``ValueError`` is
+    raised when ``floor_window`` does not overlap the remaining positive-lag
+    support (for example the default ``(40, 50)`` on a trace with a 25 s max
+    lag); pass a ``floor_window`` inside the trace instead.
+
+    The returned window spans at least ``min_cycles`` periods of ``band[0]``.
+    When the envelope already sits on the floor at ``t_start`` (short,
+    strongly attenuated high-frequency coda), the window end is pushed to
+    ``t_start + min_cycles / band[0]`` with a ``UserWarning``. ``ValueError``
+    is raised if that end lies past the trace's max lag.
     """
     bp = bandpass(ref, fs, *band)
     env = _envelope(bp, fs, smooth_s=smooth_s)
     pos = t >= 0
     tp, envp = t[pos], env[pos]
-    fmask = (tp >= floor_window[0]) & (tp <= floor_window[1])
-    floor = np.median(envp[fmask]) if fmask.any() else envp[-1]
+    t_max = float(tp[-1])
+    # mode="same" convolution: the last smooth_s/2 seconds see zero padding.
+    t_floor_max = t_max - 0.5 * max(1, int(smooth_s * fs)) / fs
+    fmask = (tp >= floor_window[0]) & (tp <= floor_window[1]) & (tp <= t_floor_max)
+    if not fmask.any():
+        raise ValueError(
+            f"floor_window {tuple(floor_window)} does not overlap the "
+            f"positive-lag support of the trace (max lag {t_max:g} s; the last "
+            f"{t_max - t_floor_max:g} s are excluded because the "
+            f"smooth_s={smooth_s:g} s envelope rolls off there). Pass a "
+            f"floor_window inside (0, {t_floor_max:g}] s."
+        )
+    floor = np.median(envp[fmask])
     flat = envp <= floor_factor * floor
     persist_n = max(1, int(persist_s * fs))
     sustained = (
@@ -1397,7 +1438,23 @@ def coda_window_from_envelope(
     )
     tsus = tp[: len(sustained)]
     candidates = np.where((tsus >= t_start) & sustained)[0]
-    t_end = float(tsus[candidates[0]]) if len(candidates) else float(tp[-1])
+    t_end = float(tsus[candidates[0]]) if len(candidates) else t_max
+    t_min_end = t_start + min_cycles / band[0]
+    if t_end < t_min_end:
+        if t_min_end > t_max:
+            raise ValueError(
+                f"a window of min_cycles={min_cycles:g} periods of "
+                f"{band[0]:g} Hz from t_start={t_start:g} s ends at "
+                f"{t_min_end:g} s, past the trace's max lag {t_max:g} s."
+            )
+        warnings.warn(
+            f"envelope of band {tuple(band)} Hz reaches the noise floor at "
+            f"{t_end:g} s, before t_start + min_cycles / band[0] = "
+            f"{t_min_end:g} s; window end set to {t_min_end:g} s. The coda "
+            "may have decayed before t_start: check the cc values.",
+            stacklevel=2,
+        )
+        t_end = t_min_end
     return t_start, t_end
 
 
