@@ -1,0 +1,115 @@
+"""Missing days and grid-edge peaks in the stretching peak pick.
+
+A missing day (a NaN row in the CCF matrix) must come back as NaN, never as a
+finite dv/v. Before the fix, ``np.argmax`` of an all-NaN CC row returned
+column 0, so the missing day read as ``eps_to_dvv(-eps_max)`` (+6.383 % at
+``eps_max = 0.06``), and the trailing-reference cumulative sum carried the
+NaN into every later reference, so every later epoch read the same value.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from codameter import deviations as D
+from codameter.synthetic_demo import (
+    Synth,
+    _trailing_stack,
+    daily_ccfs,
+    eps_to_dvv,
+    measure_stretching_trailing,
+    peak_dvv,
+)
+
+BAND = (0.3, 2.0)
+WINDOW = (8.0, 35.0)
+FS = 50.0
+EPS_MAX = 0.06
+EDGE_DVV = float(eps_to_dvv(-EPS_MAX))  # +6.383 %, the value a NaN row used to get
+
+
+@pytest.fixture(scope="module")
+def gappy():
+    s = Synth()
+    days = np.arange(0, 160)
+    truth = 0.004 * np.sin(2 * np.pi * days / 50)
+    ccfs = daily_ccfs(s.t, [s.ref], [truth], fs=s.fs, snr=8.0, seed=11)
+    gap = ccfs.copy()
+    gap[80] = np.nan
+    return s, truth, ccfs, gap
+
+
+# ---------------------------------------------------------------------------
+# C2: non-finite rows return NaN
+# ---------------------------------------------------------------------------
+def test_peak_dvv_nonfinite_row_returns_nan():
+    es = np.linspace(-EPS_MAX, EPS_MAX, 161)
+    good = np.exp(-(((es - 0.01) / 0.005) ** 2))
+    one_nan = good.copy()
+    one_nan[40] = np.nan
+    cc = np.vstack([good, np.full_like(good, np.nan), one_nan])
+    dvv, pk = peak_dvv(es, cc)
+    assert dvv[0] == pytest.approx(float(eps_to_dvv(0.01)), abs=1e-4)
+    assert pk[0] == pytest.approx(1.0, abs=5e-3)
+    assert np.isnan(dvv[1:]).all() and np.isnan(pk[1:]).all()
+
+
+def test_trailing_reference_survives_one_missing_day(gappy):
+    s, truth, ccfs, gap = gappy
+    kw = dict(band=BAND, fs=FS, window=WINDOW, ref_days=30, eps_max=EPS_MAX)
+    clean, _ = measure_stretching_trailing(ccfs, s.t, **kw)
+    dvv, cc = measure_stretching_trailing(gap, s.t, **kw)
+    assert np.isnan(dvv[80]) and np.isnan(cc[80])
+    later = np.r_[81:160]
+    assert np.isfinite(dvv[later]).all() and np.isfinite(cc[later]).all()
+    assert not np.isclose(dvv[later], EDGE_DVV).any()
+    # Days before the gap are bit-identical; days whose reference window has
+    # passed the gap differ only by cumulative-sum rounding.
+    np.testing.assert_array_equal(dvv[:80], clean[:80])
+    np.testing.assert_allclose(dvv[111:], clean[111:], rtol=0, atol=1e-12)
+    # Days whose window holds the gap use 29 of 30 days: still close to clean.
+    np.testing.assert_allclose(dvv[81:111], clean[81:111], atol=2e-4)
+
+
+def test_trailing_reference_long_gap_obeys_min_frac(gappy):
+    s, truth, ccfs, _ = gappy
+    gap = ccfs.copy()
+    gap[60:80] = np.nan  # 20 of the 30 reference days missing for day 80
+    kw = dict(band=BAND, fs=FS, window=WINDOW, ref_days=30, eps_max=EPS_MAX)
+    dvv, _ = measure_stretching_trailing(gap, s.t, min_frac=0.5, **kw)
+    assert np.isnan(dvv[80])  # 10 < ceil(0.5 * 30) days with data
+    assert np.isnan(dvv[94])  # 14 days with data
+    assert np.isfinite(dvv[95])  # 15 days with data
+    dvv0, _ = measure_stretching_trailing(gap, s.t, min_frac=0.0, **kw)
+    assert np.isfinite(dvv0[80])
+    with pytest.raises(ValueError):
+        measure_stretching_trailing(gap, s.t, min_frac=1.5, **kw)
+
+
+def test_trailing_stack_skips_missing_day(gappy):
+    _, _, ccfs, gap = gappy
+    k = 10
+    out = _trailing_stack(gap, k)
+    for d in (79, 80, 81, 85, 89, 90):
+        rows = gap[max(0, d - k + 1) : d + 1]
+        rows = rows[np.isfinite(rows).all(axis=1)]
+        np.testing.assert_allclose(out[d], rows.mean(axis=0), rtol=0, atol=1e-12)
+    assert np.isfinite(out[80:]).all()
+    # Without gaps the result is unchanged.
+    np.testing.assert_array_equal(_trailing_stack(ccfs, k)[:80], out[:80])
+    # A gap longer than (1 - min_frac) * k leaves the stack missing.
+    long_gap = ccfs.copy()
+    long_gap[50:58] = np.nan
+    assert np.isnan(_trailing_stack(long_gap, k, min_frac=0.5)[57]).all()
+    assert np.isfinite(_trailing_stack(long_gap, k, min_frac=0.2)[57]).all()
+
+
+@pytest.mark.parametrize("reference", ["fixed", "moving"])
+def test_run_pipeline_missing_day_gate_false_is_nan(gappy, reference):
+    """Missing day with gate=False yields NaN, not +6.38 %."""
+    s, truth, _, gap = gappy
+    cfg = dict(D.BASELINE, reference=reference, stack=1, gate=False)
+    dvv, valid = D.run_pipeline(gap, s.t, s.fs, cfg, eps_max=EPS_MAX)
+    assert np.isnan(dvv[80]) and not valid[80]
+    assert not np.isclose(dvv[valid], EDGE_DVV).any()
+    assert valid[81:].all()

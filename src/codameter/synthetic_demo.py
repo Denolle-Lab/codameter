@@ -512,12 +512,25 @@ def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     a current waveform that had to be *dilated* to match the reference
     (``epsilon > 0``) means travel times lengthened, i.e. the velocity
     *dropped*. (Before v0.4.0 this returned epsilon itself, labeled dv/v.)
+
+    A row of ``cc`` holding any non-finite value (a missing day, or a NaN
+    reference) returns NaN for both dv/v and the peak CC. Before this was
+    enforced, ``argmax`` of an all-NaN row picked column 0, so a missing day
+    came back as the finite grid-edge value ``eps_to_dvv(-eps_max)``
+    (+6.383 % at ``eps_max = 0.06``).
     """
-    cc = np.atleast_2d(cc)
-    idx = np.argmax(cc, axis=1)
+    cc = np.atleast_2d(np.asarray(cc, dtype=float))
+    ndays = cc.shape[0]
+    ok = np.isfinite(cc).all(axis=1)
+    idx = np.argmax(np.where(ok[:, None], cc, -np.inf), axis=1)
     de = es[1] - es[0]
-    eps = np.array([es[i] + _parabolic(cc[d], i) * de for d, i in enumerate(idx)])
-    return eps_to_dvv(eps), cc[np.arange(cc.shape[0]), idx]
+    eps = np.full(ndays, np.nan)
+    peak = np.full(ndays, np.nan)
+    for d in np.flatnonzero(ok):
+        i = idx[d]
+        eps[d] = es[i] + _parabolic(cc[d], i) * de
+        peak[d] = cc[d, i]
+    return eps_to_dvv(eps), peak
 
 
 def measure_stretching(
@@ -601,6 +614,7 @@ def measure_stretching_trailing(
     eps_max: float = 0.06,
     n_eps: int = 161,
     prefiltered: bool = False,
+    min_frac: float = 0.5,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized stretching against a trailing reference (previous ``ref_days``).
 
@@ -617,18 +631,36 @@ def measure_stretching_trailing(
 
     Returns ``(dvv, cc)`` over the full length of ``cur_mat``; the ``ref_days``
     warm-up epochs are NaN.
+
+    Missing days (rows with any non-finite sample) are skipped: the reference
+    for day d is the mean of the rows in ``[d - ref_days, d)`` that have data,
+    and is NaN when fewer than ``ceil(min_frac * ref_days)`` (at least one)
+    of them do. A missing day itself returns NaN. Without gaps the result is
+    bit-identical to the plain trailing mean. (Before this, one NaN day
+    entered the cumulative sum and made every later reference NaN, and every
+    later epoch came back as the grid-edge value.)
     """
+    if not 0.0 <= min_frac <= 1.0:
+        raise ValueError(f"min_frac must lie in [0, 1], got {min_frac}")
     cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
     ndays, nlag = cur_mat.shape
     dvv = np.full(ndays, np.nan)
     cc_peak = np.full(ndays, np.nan)
     if ndays <= ref_days:
         return dvv, cc_peak
-    # Trailing reference for day d is the mean of rows [d - ref_days, d).
-    csum = np.cumsum(cur_mat, axis=0, dtype=np.float64)
+    # Trailing reference for day d is the mean of the rows in [d - ref_days, d)
+    # that have data; missing rows contribute zero to the sum and to the count.
+    ok = np.isfinite(cur_mat).all(axis=1)
+    filled = cur_mat if ok.all() else np.where(ok[:, None], cur_mat, 0.0)
+    csum = np.cumsum(filled, axis=0, dtype=np.float64)
+    cnt = np.cumsum(ok, dtype=np.float64)
     head = csum[ref_days - 1 : ndays - 1]
     tail = np.concatenate([np.zeros((1, nlag)), csum[: ndays - ref_days - 1]], axis=0)
-    refs = (head - tail) / float(ref_days)
+    nref = cnt[ref_days - 1 : ndays - 1] - np.concatenate(
+        [[0.0], cnt[: ndays - ref_days - 1]]
+    )
+    refs = (head - tail) / np.maximum(nref, 1.0)[:, None]
+    refs[nref < max(1, int(np.ceil(min_frac * ref_days)))] = np.nan
     reffs = refs if prefiltered else bandpass(refs, fs, *band)
 
     sel, _ = _stretch_window(t, window, eps_max, branch)
@@ -1333,18 +1365,38 @@ def _boost_fonts(*axes, tick=13.0, label=15.0, title=16.0):
         ax.title.set_size(title)
 
 
-def _trailing_stack(ccfs: np.ndarray, k: int) -> np.ndarray:
+def _trailing_stack(ccfs: np.ndarray, k: int, min_frac: float = 0.5) -> np.ndarray:
+    """Trailing mean of the last ``k`` days, skipping missing (NaN) days.
+
+    Day d averages the rows in ``[d - k + 1, d]`` that have data (rows with
+    any non-finite sample are missing). The window is shorter at the start
+    of the series. Day d is NaN when fewer than ``ceil(min_frac * w)`` (at
+    least one) of the ``w = min(d + 1, k)`` rows in its window have data, so
+    a stack never reaches back across a long gap with a single day. Without
+    gaps the result is bit-identical to the plain trailing mean. (Before
+    this, one NaN day entered the cumulative sum and made every later stack
+    NaN.)
+    """
     if k <= 1:
         return ccfs
-    # Trailing mean of the last k days (shorter at the start), as a difference
-    # of float64 cumulative sums: O(ndays * nlag) instead of O(ndays * k * nlag).
+    if not 0.0 <= min_frac <= 1.0:
+        raise ValueError(f"min_frac must lie in [0, 1], got {min_frac}")
+    # Trailing mean as a difference of float64 cumulative sums:
+    # O(ndays * nlag) instead of O(ndays * k * nlag).
     ndays = ccfs.shape[0]
-    csum = np.cumsum(ccfs, axis=0, dtype=np.float64)
+    ok = np.isfinite(ccfs).all(axis=1)
+    filled = ccfs if ok.all() else np.where(ok[:, None], ccfs, 0.0)
+    csum = np.cumsum(filled, axis=0, dtype=np.float64)
     out = np.empty_like(csum)
     out[:k] = csum[:k]
     np.subtract(csum[k:], csum[:-k], out=out[k:])  # window sum over [d-k+1, d]
-    counts = np.minimum(np.arange(1, ndays + 1), k).astype(np.float64)
-    out /= counts[:, None]
+    cnt = np.cumsum(ok, dtype=np.float64)
+    counts = cnt.copy()
+    counts[k:] -= cnt[:-k]  # rows with data in [d-k+1, d]
+    out /= np.maximum(counts, 1.0)[:, None]
+    window = np.minimum(np.arange(1, ndays + 1), k)
+    need = np.maximum(1, np.ceil(min_frac * window))
+    out[counts < need] = np.nan
     return out
 
 

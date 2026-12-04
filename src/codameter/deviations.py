@@ -93,7 +93,17 @@ GATE_CC = (
 # Run one pipeline configuration on a shared set of daily CCFs.
 # ---------------------------------------------------------------------------
 def _moving_reference(
-    name, ccfs, t, *, band, fs, window, ref_days=45, collect_cc=False, **kw
+    name,
+    ccfs,
+    t,
+    *,
+    band,
+    fs,
+    window,
+    ref_days=45,
+    collect_cc=False,
+    min_frac=0.5,
+    **kw,
 ):
     """Generic trailing-reference measurement for *any* estimator.
 
@@ -107,17 +117,35 @@ def _moving_reference(
     :func:`codameter.synthetic_demo.measure_stretching_trailing` fast path
     (identical to float rounding, ~5x faster); the generic per-day loop below
     serves every other estimator.
+
+    Missing days (rows with any non-finite sample) are skipped in the
+    reference, which is the mean of the rows with data and is missing when
+    fewer than ``ceil(min_frac * ref_days)`` of them have data; a missing day
+    is NaN itself. Without gaps this is the plain trailing mean.
     """
     if name == "stretching (TS)":
         out, cc_out = measure_stretching_trailing(
-            ccfs, t, band=band, fs=fs, window=window, ref_days=ref_days, **kw
+            ccfs,
+            t,
+            band=band,
+            fs=fs,
+            window=window,
+            ref_days=ref_days,
+            min_frac=min_frac,
+            **kw,
         )
         return (out, cc_out) if collect_cc else out
     ndays = ccfs.shape[0]
     out = np.full(ndays, np.nan)
     cc_out = np.full(ndays, np.nan)
+    have = np.isfinite(ccfs).all(axis=1)
+    need = max(1, int(np.ceil(min_frac * ref_days)))
     for d in range(ref_days, ndays):
-        ref = ccfs[d - ref_days : d].mean(axis=0)
+        in_ref = have[d - ref_days : d]
+        if not have[d] or in_ref.sum() < need:
+            continue
+        rows = ccfs[d - ref_days : d]
+        ref = rows.mean(axis=0) if in_ref.all() else rows[in_ref].mean(axis=0)
         if collect_cc:
             res = METHODS[name](ccfs[d], ref, t, band=band, fs=fs, window=window, **kw)
             if isinstance(res, tuple):
@@ -189,7 +217,10 @@ def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05, return_cc=False, prefiltered
 
     cc = None
     if ref == "fixed":
-        reference = ccfs[: int(0.6 * len(ccfs))].mean(axis=0)  # long stable stack
+        # Long stable stack over the first 60 % of days that have data.
+        early = ccfs[: int(0.6 * len(ccfs))]
+        have = np.isfinite(early).all(axis=1)
+        reference = (early if have.all() else early[have]).mean(axis=0)
         if name == "stretching (TS)":
             dvv, cc = measure_stretching(
                 stacked,
@@ -241,7 +272,10 @@ def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05, return_cc=False, prefiltered
     else:
         raise ValueError(ref)
 
-    dvv = np.asarray(dvv, float)
+    dvv = np.array(dvv, float)
+    # An epoch whose stacked waveform is missing has no measurement, whatever
+    # value the estimator returned for it (DTW returned ~0 on a NaN trace).
+    dvv[~np.isfinite(stacked).all(axis=1)] = np.nan
     valid = np.isfinite(dvv)
     if cfg.get("gate") and ref in ("fixed", "moving"):
         # The gate is a property of the data at this band, window, stack and
