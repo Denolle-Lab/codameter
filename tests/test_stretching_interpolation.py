@@ -280,6 +280,31 @@ def test_trailing_and_wts_accept_interp():
     assert abs(w_bl[0] / dvv - 1.0) <= abs(w_lin[0] / dvv - 1.0) + 0.02
 
 
+def test_bandlimited_trailing_skips_missing_day():
+    """A missing day stays NaN on the band-limited trailing path (#57 with #56).
+
+    The sparse operator acts on each day's column alone, so the NaN row does
+    not leak into other days, and later references skip it as in linear mode.
+    """
+    t = np.arange(-1250, 1251) / FS
+    freqs, phases = _tones((8.0, 16.0), 2)
+    rows = np.vstack(
+        [_tone_coda(t * (1.0 - 0.0005 * (d % 3)), freqs, phases) for d in range(14)]
+    )
+    gap = rows.copy()
+    gap[8] = np.nan
+    kw = dict(band=(8.0, 16.0), fs=FS, window=(1.0, 6.0), eps_max=0.03, n_eps=121)
+    clean, _ = measure_stretching_trailing(rows, t, ref_days=5, **kw)
+    dvv, cc = measure_stretching_trailing(gap, t, ref_days=5, **kw)
+    assert np.isnan(dvv[8]) and np.isnan(cc[8])
+    assert np.isfinite(dvv[9:]).all() and np.isfinite(cc[9:]).all()
+    np.testing.assert_array_equal(dvv[:8], clean[:8])
+    for d in (9, 11, 13):
+        keep = [i for i in range(d - 5, d) if i != 8]
+        d_loop, _ = measure_stretching(gap[d], gap[keep].mean(axis=0), t, **kw)
+        assert dvv[d] == pytest.approx(d_loop[0], abs=1e-10)
+
+
 def test_float32_lag_axis_is_accepted():
     """Float32 lags (HDF5, ASDF, zarr) worked with np.interp and must still work.
 
