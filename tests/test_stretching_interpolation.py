@@ -13,8 +13,11 @@ recovery with an estimator from the same module -- a self-consistency check
 that would pass even if generator and estimator were *both* wrong in the
 same way (this is exactly the pre-v0.4.0 failure mode: internally coherent,
 anticorrelated with reality). ``test_independent_analytic_oracle_*`` below
-is deliberately built without calling ``impose_dvv`` or ``make_coda`` at
-all, so it does not share that blind spot.
+is deliberately built without calling ``impose_dvv``, ``make_coda`` or any
+interpolator: the current trace is the closed-form coda evaluated at
+``t * (1 + dvv)``, so it does not share that blind spot. The high-frequency
+oracle (8-16 Hz and 11.3-20 Hz at fs 50 Hz) locks the band-limited
+resampling: linear interpolation over-reads dv/v there by 13-34 %.
 """
 
 from __future__ import annotations
@@ -33,9 +36,12 @@ from codameter.synthetic_demo import (
     dvv_to_epsilon,
     eps_to_dvv,
     impose_dvv,
+    impose_dvv_branch,
+    interp_bandlimited,
     make_coda,
     measure_stretching,
     measure_stretching_trailing,
+    measure_wts,
     peak_dvv,
     stretching_cc,
 )
@@ -85,13 +91,190 @@ def test_independent_analytic_oracle_recovers_dvv(dvv_true):
     bug (the actual pre-v0.4.0 failure) cannot hide behind this test."""
     t = np.arange(-2500, 2501) / FS  # +/-50 s, independent of Synth()
     reference = _handbuilt_coda(t)
-    # Physical relation applied by hand: current(t) = reference(t*(1+dvv)).
-    current = np.interp(t * (1.0 + dvv_true), t, reference)[None, :]
+    # Physical relation in closed form: current(t) = reference(t*(1+dvv)),
+    # evaluated analytically, with no interpolation of sampled data.
+    current = _handbuilt_coda(t * (1.0 + dvv_true))[None, :]
     rec, cc = measure_stretching(
         current, reference, t, band=BAND, fs=FS, window=WINDOW, eps_max=0.06
     )
     assert rec[0] == pytest.approx(dvv_true, abs=2e-3)
     assert cc[0] > 0.99
+
+
+def _tone_coda(t: np.ndarray, freqs: np.ndarray, phases: np.ndarray) -> np.ndarray:
+    """Closed-form symmetric coda: a sum of tones with a 6 s decay."""
+    a = np.abs(t)[:, None]
+    return np.cos(2 * np.pi * freqs[None, :] * a + phases[None, :]).sum(1) * np.exp(
+        -np.abs(t) / 6.0
+    )
+
+
+def _tones(band, seed, n=40):
+    rng = np.random.default_rng(seed)
+    freqs = rng.uniform(band[0] * 1.05, band[1] * 0.95, n)
+    return freqs, rng.uniform(0.0, 2 * np.pi, n)
+
+
+HF_CASES = [((8.0, 16.0), (1.0, 6.0)), ((11.3, 20.0), (1.0, 4.0))]
+
+
+@pytest.mark.parametrize("band,window", HF_CASES)
+@pytest.mark.parametrize("dvv_true", [-0.001, -0.005])
+def test_independent_analytic_oracle_high_frequency(band, window, dvv_true):
+    """Closed-form oracle at fs 50 Hz, 8-16 and 11.3-20 Hz: |gain - 1| < 0.02.
+
+    Before band-limited resampling the default estimator read 1.13 (8-16 Hz)
+    and 1.34 (11.3-20 Hz) times the true dv/v at -0.1 %, and 0.94 at
+    11.3-20 Hz and -0.5 %.
+    """
+    t = np.arange(-1250, 1251) / FS
+    for seed in range(3):
+        freqs, phases = _tones(band, seed)
+        reference = _tone_coda(t, freqs, phases)
+        current = _tone_coda(t * (1.0 + dvv_true), freqs, phases)
+        rec, cc = measure_stretching(
+            current[None, :], reference, t, band=band, fs=FS, window=window
+        )
+        gain = rec[0] / dvv_true
+        assert abs(gain - 1.0) < 0.02, f"seed {seed}: gain {gain:.3f}"
+        assert cc[0] > 0.99
+
+
+@pytest.mark.parametrize("band,window", HF_CASES)
+@pytest.mark.parametrize("dvv_true", [-0.001, -0.005])
+def test_impose_dvv_matches_closed_form_high_frequency(band, window, dvv_true):
+    """impose_dvv injects the requested stretch at 8-20 Hz (fs 50 Hz).
+
+    Checked two ways: the injected trace is close to the closed-form stretch
+    sample by sample, and the band-limited estimator reads it back with
+    |gain - 1| < 0.02. Linear injection gave 0.29-0.83 of the request.
+    """
+    t = np.arange(-1250, 1251) / FS
+    freqs, phases = _tones(band, 7)
+    reference = _tone_coda(t, freqs, phases)
+    exact = _tone_coda(t * (1.0 + dvv_true), freqs, phases)
+    injected = impose_dvv(reference, t, dvv_true)
+    sel = _window_mask(t, window)
+    rel = np.linalg.norm((injected - exact)[sel]) / np.linalg.norm(exact[sel])
+    assert rel < 0.01
+    rec, _ = measure_stretching(
+        injected[None, :], reference, t, band=band, fs=FS, window=window
+    )
+    assert abs(rec[0] / dvv_true - 1.0) < 0.02
+
+
+def test_interp_bandlimited_accuracy_at_08_nyquist():
+    """Kernel amplitude/delay error < 0.02 at 0.8 Nyquist, all fractional offsets."""
+    n = np.arange(4000, dtype=float)
+    q = 1000.0 + np.arange(2000) + np.linspace(0.0, 1.0, 2000)
+    for fr in (0.1, 0.3, 0.4):
+        x = np.cos(2 * np.pi * fr * n + 0.4)
+        err = np.max(
+            np.abs(interp_bandlimited(q, n, x) - np.cos(2 * np.pi * fr * q + 0.4))
+        )
+        assert err < 0.02, (fr, err)
+
+
+def test_interp_bandlimited_exact_on_grid_and_stacks():
+    t = np.arange(-500, 501) / FS
+    x = np.random.default_rng(0).standard_normal((3, t.size))
+    assert np.array_equal(interp_bandlimited(t, t, x), x)
+    assert np.array_equal(interp_bandlimited(t[:-2] + 2 / FS, t, x[1]), x[1, 2:])
+    assert np.array_equal(impose_dvv(x[0], t, 0.0), x[0])
+    q = t * 1.003
+    stacked = interp_bandlimited(q, t, x)
+    assert np.allclose(stacked[2], interp_bandlimited(q, t, x[2]), rtol=0, atol=1e-14)
+    with pytest.raises(ValueError):
+        interp_bandlimited(
+            q, np.sort(np.random.default_rng(1).uniform(-10, 10, t.size)), x[0]
+        )
+
+
+def test_linear_mode_reproduces_np_interp():
+    """interp='linear' is the former code path, bit for bit."""
+    s = Synth()
+    for dvv in (0.003, -0.02):
+        assert np.array_equal(
+            impose_dvv(s.ref, s.t, dvv, interp="linear"),
+            np.interp(s.t * (1.0 + dvv), s.t, s.ref),
+        )
+    causal = s.t >= 0
+    legacy = np.empty_like(s.ref)
+    legacy[causal] = np.interp(s.t[causal] * 1.01, s.t, s.ref)
+    legacy[~causal] = np.interp(s.t[~causal] * 0.995, s.t, s.ref)
+    assert np.array_equal(
+        impose_dvv_branch(s.ref, s.t, 0.01, -0.005, interp="linear"), legacy
+    )
+
+
+def _legacy_linear_stretching_cc(cur_mat, ref, t, *, band, fs, window, eps_max, n_eps):
+    """Copy of the linear gather in stretching_cc before the interp option."""
+    cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
+    curf_full = bandpass(cur_mat, fs, *band)
+    reff = bandpass(ref, fs, *band)
+    es = np.linspace(-eps_max, eps_max, n_eps)
+    sel, _ = _stretch_window(t, window, eps_max, "both")
+    tsel = t[sel]
+    refw = reff[sel]
+    refw = refw / (np.linalg.norm(refw) + 1e-12)
+    cc = np.empty((curf_full.shape[0], n_eps))
+    for ei, e in enumerate(es):
+        q = (1.0 + e) * tsel
+        j = np.clip(np.searchsorted(t, q, side="right") - 1, 0, t.size - 2)
+        w = np.clip((q - t[j]) / (t[j + 1] - t[j]), 0.0, 1.0)
+        trials = curf_full[:, j] * (1.0 - w) + curf_full[:, j + 1] * w
+        trials = trials / (np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12)
+        cc[:, ei] = trials @ refw
+    return es, cc
+
+
+@pytest.mark.parametrize("band", [(0.3, 2.0), (8.0, 16.0)])
+def test_linear_interp_is_bit_identical_to_legacy(band):
+    s = Synth()
+    cur = daily_ccfs(s.t, [s.ref], [np.array([0.002, -0.004])], fs=FS, seed=3)
+    kw = dict(band=band, fs=FS, window=(3.0, 20.0), eps_max=0.03, n_eps=61)
+    _, cc_old = _legacy_linear_stretching_cc(cur, s.ref, s.t, **kw)
+    _, cc_new = stretching_cc(cur, s.ref, s.t, interp="linear", **kw)
+    assert np.array_equal(cc_old, cc_new)
+
+
+def test_auto_interp_switch():
+    """'auto' keeps the linear gather at band[1]/fs <= 0.05, else band-limited."""
+    s = Synth()
+    cur = daily_ccfs(s.t, [s.ref], [np.array([0.003])], fs=FS, seed=4)
+    kw = dict(fs=FS, window=(3.0, 20.0), eps_max=0.03, n_eps=61)
+    for band, expect in (
+        ((0.3, 2.0), "linear"),
+        ((1.0, 2.5), "linear"),
+        ((1.0, 2.6), "bandlimited"),
+        ((8.0, 16.0), "bandlimited"),
+    ):
+        _, auto = stretching_cc(cur, s.ref, s.t, band=band, **kw)
+        _, fixed = stretching_cc(cur, s.ref, s.t, band=band, interp=expect, **kw)
+        assert np.array_equal(auto, fixed), band
+    with pytest.raises(ValueError):
+        stretching_cc(cur, s.ref, s.t, band=(0.3, 2.0), interp="cubic", **kw)
+
+
+def test_trailing_and_wts_accept_interp():
+    """The trailing fast path and WTS honour interp and stay close at high f."""
+    t = np.arange(-1250, 1251) / FS
+    freqs, phases = _tones((8.0, 16.0), 2)
+    ref = _tone_coda(t, freqs, phases)
+    dvv = -0.002
+    rows = np.vstack([ref] * 5 + [_tone_coda(t * (1.0 + dvv), freqs, phases)])
+    kw = dict(band=(8.0, 16.0), fs=FS, window=(1.0, 6.0), eps_max=0.03, n_eps=121)
+    d_bl, c_bl = measure_stretching_trailing(rows, t, ref_days=5, **kw)
+    assert abs(d_bl[5] / dvv - 1.0) < 0.02
+    d_loop, c_loop = measure_stretching(rows[5], rows[:5].mean(axis=0), t, **kw)
+    assert d_bl[5] == pytest.approx(d_loop[0], abs=1e-10)
+    assert c_bl[5] == pytest.approx(c_loop[0], abs=1e-10)
+    d_lin, _ = measure_stretching_trailing(rows, t, ref_days=5, interp="linear", **kw)
+    assert abs(d_lin[5] - d_bl[5]) > 1e-6
+    w_bl = measure_wts(rows[5:], ref, t, nfreq=6, **kw)
+    w_lin = measure_wts(rows[5:], ref, t, nfreq=6, interp="linear", **kw)
+    assert np.isfinite(w_bl[0]) and np.isfinite(w_lin[0])
+    assert abs(w_bl[0] / dvv - 1.0) <= abs(w_lin[0] / dvv - 1.0) + 0.02
 
 
 # ---------------------------------------------------------------------------

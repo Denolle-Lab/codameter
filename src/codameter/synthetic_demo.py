@@ -38,6 +38,7 @@ the imposed value (verified in :func:`_self_check`).
 
 from __future__ import annotations
 
+import functools
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -202,17 +203,147 @@ def make_coda(
     return t, coda
 
 
-def impose_dvv(ref: np.ndarray, t: np.ndarray, dvv: float) -> np.ndarray:
+# ---------------------------------------------------------------------------
+# Band-limited fractional resampling
+# ---------------------------------------------------------------------------
+# Linear interpolation between samples is a low-pass filter whose amplitude
+# and delay depend on the fractional position of the query point. At 50 Hz
+# sampling it biases stretching dv/v by 13-34 % at 8-20 Hz for |dv/v| = 0.1 %
+# and makes impose_dvv inject 0.56-0.78x the requested change there. The
+# kernel below is a Kaiser-windowed sinc with 2*_BL_HALF taps. With half-width
+# 8 and beta 5 the complex response error |H - 1| stays below 0.005 up to
+# 0.8 Nyquist for every fractional offset (0.0016 at 0.6 Nyquist). Eight
+# taps cannot reach 0.02 at 0.8 Nyquist with any Kaiser beta.
+_BL_HALF = 8
+_BL_BETA = 5.0
+# interp="auto" switches the stretching estimators to the band-limited
+# kernel when band[1] / fs exceeds this ratio. Below it the linear gather is
+# kept bit-identical; at 0.1 the linear bias is still 2-5 %.
+_AUTO_BANDLIMITED_FRAC = 0.05
+
+
+def _uniform_grid(t: np.ndarray) -> tuple[float, float]:
+    """Return ``(t0, dt)`` of a uniformly sampled axis, or raise ValueError."""
+    t = np.asarray(t, float)
+    if t.ndim != 1 or t.size < 2:
+        raise ValueError("band-limited resampling needs a 1-D axis of >= 2 samples")
+    dt = (t[-1] - t[0]) / (t.size - 1)
+    if dt <= 0 or not np.allclose(np.diff(t), dt, rtol=0.0, atol=1e-6 * dt):
+        raise ValueError(
+            "band-limited resampling needs a uniformly sampled, increasing "
+            "axis; pass interp='linear' for an irregular axis"
+        )
+    return float(t[0]), float(dt)
+
+
+@functools.lru_cache(maxsize=1)
+def _kaiser_table() -> tuple[np.ndarray, np.ndarray]:
+    """Kaiser window on ``[-_BL_HALF, _BL_HALF]``, tabulated at 2**15 points.
+
+    ``scipy.special.i0`` costs about 15 ms per 80 000 values; a linear lookup
+    in this table is much faster and differs from it by < 1e-8.
+    """
+    from scipy.special import i0
+
+    grid = np.linspace(-_BL_HALF, _BL_HALF, 2**15 + 1)
+    arg = np.sqrt(np.clip(1.0 - (grid / _BL_HALF) ** 2, 0.0, None))
+    return grid, i0(_BL_BETA * arg) / i0(_BL_BETA)
+
+
+def _bandlimited_taps(pos: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Tap indices and weights for fractional sample positions ``pos``.
+
+    Positions are clamped to ``[0, n - 1]`` and tap indices to the array, so
+    the signal is extended by its end values, the same convention as
+    ``np.interp``. At integer positions the weights are exactly one tap of
+    1.0, so a zero shift returns the input unchanged.
+    """
+    pos = np.clip(np.asarray(pos, float), 0.0, n - 1.0)
+    # Snap positions within float rounding of a sample onto it.
+    near = np.round(pos)
+    pos = np.where(np.abs(pos - near) < 1e-9, near, pos)
+    j0 = np.floor(pos)
+    mu = pos - j0
+    k = np.arange(-_BL_HALF + 1, _BL_HALF + 1)
+    x = k[None, :] - mu[:, None]
+    grid, table = _kaiser_table()
+    u = (x - grid[0]) * ((grid.size - 1) / (grid[-1] - grid[0]))
+    iu = np.clip(u.astype(np.int64), 0, grid.size - 2)
+    fu = u - iu
+    # sinc(k - mu) = -(-1)**k * sin(pi*mu) / (pi*(k - mu)): one sine per row.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sinc = (-np.sin(np.pi * mu))[:, None] * ((-1.0) ** k)[None, :] / (np.pi * x)
+    w = sinc * (table[iu] * (1.0 - fu) + table[iu + 1] * fu)
+    # On-grid queries (mu == 0) take the sample itself, exactly.
+    w[mu == 0.0] = k == 0
+    idx = np.clip(j0.astype(np.int64)[:, None] + k[None, :], 0, n - 1)
+    return idx, w
+
+
+def _bandlimited_operator(tq: np.ndarray, t: np.ndarray):
+    """Sparse ``[len(tq), len(t)]`` matrix resampling a trace on ``t`` at ``tq``."""
+    from scipy.sparse import csr_matrix
+
+    t0, dt = _uniform_grid(t)
+    idx, w = _bandlimited_taps((np.asarray(tq, float) - t0) / dt, t.size)
+    rows = np.repeat(np.arange(idx.shape[0]), idx.shape[1])
+    return csr_matrix((w.ravel(), (rows, idx.ravel())), shape=(idx.shape[0], t.size))
+
+
+def interp_bandlimited(tq: np.ndarray, t: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Band-limited counterpart of ``np.interp(tq, t, x)`` on a uniform axis.
+
+    ``x`` may be 1-D or a stack ``[..., len(t)]`` resampled along its last
+    axis. Uses a Kaiser-windowed sinc with ``2 * _BL_HALF`` taps (amplitude
+    and delay error below 0.5 % up to 0.8 Nyquist). Queries outside ``t``
+    are clamped to the end samples, as ``np.interp`` does.
+    """
+    x = np.asarray(x, float)
+    t0, dt = _uniform_grid(t)
+    tq = np.asarray(tq, float)
+    idx, w = _bandlimited_taps((tq.ravel() - t0) / dt, t.size)
+    out = np.einsum("...qk,qk->...q", x[..., idx], w)
+    return out.reshape(x.shape[:-1] + tq.shape)
+
+
+def _resolve_interp(interp: str, band: tuple[float, float], fs: float) -> str:
+    """Map ``interp`` ('auto' | 'linear' | 'bandlimited') to a concrete kernel."""
+    if interp == "auto":
+        return "bandlimited" if band[1] / fs > _AUTO_BANDLIMITED_FRAC else "linear"
+    if interp not in ("linear", "bandlimited"):
+        raise ValueError(
+            f"interp must be 'auto', 'linear' or 'bandlimited', got {interp!r}"
+        )
+    return interp
+
+
+def _resample(tq: np.ndarray, t: np.ndarray, x: np.ndarray, interp: str) -> np.ndarray:
+    """``np.interp`` or :func:`interp_bandlimited`, chosen by ``interp``."""
+    if interp == "linear":
+        return np.interp(tq, t, x)
+    if interp == "bandlimited":
+        return interp_bandlimited(tq, t, x)
+    raise ValueError(f"interp must be 'linear' or 'bandlimited', got {interp!r}")
+
+
+def impose_dvv(
+    ref: np.ndarray, t: np.ndarray, dvv: float, *, interp: str = "bandlimited"
+) -> np.ndarray:
     """Apply a homogeneous velocity change by stretching the coda in lapse time.
 
     **Sign convention (physical dv/v)**: ``dvv`` is the fractional velocity
     change. A velocity *increase* (``dvv > 0``) shortens travel times, so a
     feature at reference lapse ``tau`` appears at ``tau / (1 + dvv)`` on the
     current waveform -- equivalently, ``current(t) = reference(t*(1+dvv))``
-    for every ``t``, which is exactly the ``np.interp`` call below: the
-    output at time ``t`` is the reference sampled at ``t*(1+dvv)``. This is
-    the exact time-ratio relation implied by ``t_current/t_reference =
-    1/(1+dvv)``, not a first-order approximation.
+    for every ``t``: the output at time ``t`` is the reference sampled at
+    ``t*(1+dvv)``. This is the exact time-ratio relation implied by
+    ``t_current/t_reference = 1/(1+dvv)``, not a first-order approximation.
+
+    ``interp='bandlimited'`` (default) resamples with a windowed sinc
+    (:func:`interp_bandlimited`). ``interp='linear'`` reproduces the
+    ``np.interp`` call used before this option existed; it injects too
+    little stretch above about 0.1 fs (0.56x the requested dv/v at
+    11.3-20 Hz, fs 50 Hz, dv/v -0.1 %).
 
     The stretching estimators invert this relation the other way: they
     resample the *current* waveform (not the reference) at trial positions
@@ -221,11 +352,16 @@ def impose_dvv(ref: np.ndarray, t: np.ndarray, dvv: float) -> np.ndarray:
     first-order accurate). (Before v0.4.0 this function used the epsilon
     convention: positive argument meant coda dilation, i.e. a slowdown.)
     """
-    return np.interp(t * (1.0 + dvv), t, ref)
+    return _resample(t * (1.0 + dvv), t, ref, interp)
 
 
 def impose_dvv_branch(
-    ref: np.ndarray, t: np.ndarray, dvv_causal: float, dvv_acausal: float
+    ref: np.ndarray,
+    t: np.ndarray,
+    dvv_causal: float,
+    dvv_acausal: float,
+    *,
+    interp: str = "bandlimited",
 ) -> np.ndarray:
     """Apply *different* velocity changes to the causal and acausal branches.
 
@@ -236,12 +372,13 @@ def impose_dvv_branch(
     other --- not because either branch is "wrong", but because they measure
     partly different quantities. This stretches each branch about zero lag by its
     own ``dv/v`` so a heterogeneous change can be imposed and its ground truth is
-    known per branch (see :func:`fig_branch_asymmetry`).
+    known per branch (see :func:`fig_branch_asymmetry`). ``interp`` is as in
+    :func:`impose_dvv`.
     """
     out = np.empty_like(ref)
     causal = t >= 0
-    out[causal] = np.interp(t[causal] * (1.0 + dvv_causal), t, ref)
-    out[~causal] = np.interp(t[~causal] * (1.0 + dvv_acausal), t, ref)
+    out[causal] = _resample(t[causal] * (1.0 + dvv_causal), t, ref, interp)
+    out[~causal] = _resample(t[~causal] * (1.0 + dvv_acausal), t, ref, interp)
     return out
 
 
@@ -258,6 +395,7 @@ def daily_ccfs(
     decorr: float = 0.0,
     gen_band: tuple[float, float] = (0.05, 10.0),
     seed: int = 1,
+    interp: str = "bandlimited",
 ) -> np.ndarray:
     """Generate a stack of noisy daily CCFs with imposed, per-component dv/v.
 
@@ -273,6 +411,8 @@ def daily_ccfs(
         Fraction of an independent fresh coda added each day, modelling
         non-repeatable noise sources / changing scatterers (waveform
         decorrelation), which biases as well as scatters.
+    interp
+        Resampling kernel of :func:`impose_dvv` ('bandlimited' or 'linear').
     """
     rng = np.random.default_rng(seed)
     ndays = len(dvv_series[0])
@@ -282,7 +422,7 @@ def daily_ccfs(
     for d in range(ndays):
         sig = np.zeros(nlag)
         for comp, series in zip(components, dvv_series, strict=False):
-            sig = sig + impose_dvv(comp, t, float(series[d]))
+            sig = sig + impose_dvv(comp, t, float(series[d]), interp=interp)
         if decorr > 0:
             fresh = bandpass(rng.standard_normal(nlag), fs, *gen_band)
             fresh *= np.exp(-np.abs(t) / 12.0)
@@ -304,6 +444,7 @@ def branch_daily_ccfs(
     snr: float = 8.0,
     gen_band: tuple[float, float] = (0.05, 10.0),
     seed: int = 1,
+    interp: str = "bandlimited",
 ) -> np.ndarray:
     """Daily CCFs whose causal and acausal branches carry *different* dv/v(t).
 
@@ -312,7 +453,8 @@ def branch_daily_ccfs(
     both arguments reproduces a homogeneous (branch-symmetric) medium; passing a
     strong causal and a weak acausal series models a change localized in the
     volume the causal branch samples (the heterogeneous case in
-    :func:`fig_branch_asymmetry`).
+    :func:`fig_branch_asymmetry`). ``interp`` selects the resampling kernel
+    of :func:`impose_dvv_branch`.
     """
     if ref.shape != t.shape:
         raise ValueError(
@@ -330,7 +472,9 @@ def branch_daily_ccfs(
     ref_rms = np.sqrt(np.mean(ref**2))
     out = np.empty((ndays, t.size))
     for d in range(ndays):
-        sig = impose_dvv_branch(ref, t, float(dvv_causal[d]), float(dvv_acausal[d]))
+        sig = impose_dvv_branch(
+            ref, t, float(dvv_causal[d]), float(dvv_acausal[d]), interp=interp
+        )
         noise = bandpass(rng.standard_normal(t.size), fs, *gen_band)
         noise *= (ref_rms / snr) / np.sqrt(np.mean(noise**2))
         out[d] = sig + noise
@@ -417,6 +561,7 @@ def stretching_cc(
     eps_max: float = 0.06,
     n_eps: int = 161,
     prefiltered: bool = False,
+    interp: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray]:
     """The full correlation-coefficient image ``CC(epsilon, time)``.
 
@@ -439,7 +584,15 @@ def stretching_cc(
     band-passed at ``band`` and the internal band-pass is skipped (valid
     because band-passing is linear and commutes with the linear stacking that
     builds references — see :func:`codameter.deviations.run_pipeline`).
+
+    ``interp`` sets how the current trace is resampled at the trial
+    positions. ``'linear'`` is the linear gather used before this option
+    existed (bit-identical). ``'bandlimited'`` uses the windowed-sinc kernel
+    of :func:`interp_bandlimited`. ``'auto'`` (default) picks band-limited
+    when ``band[1] / fs > 0.05`` and linear otherwise. Linear resampling
+    over-reads dv/v by 13-34 % at 8-20 Hz with fs 50 Hz and |dv/v| = 0.1 %.
     """
+    mode = _resolve_interp(interp, band, fs)
     cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
     curf_full = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
     reff = ref if prefiltered else bandpass(ref, fs, *band)
@@ -451,14 +604,19 @@ def stretching_cc(
     refw = refw / (np.linalg.norm(refw) + 1e-12)
 
     cc = np.empty((curf_full.shape[0], n_eps))
+    if mode == "bandlimited":
+        cur_t = np.ascontiguousarray(curf_full.T)
     for ei, e in enumerate(es):
-        # Gather indices/weights of np.interp((1+e)*t, t, .) on the window,
-        # clamped at the grid ends exactly as np.interp clamps -- unreached
-        # in practice since _stretch_window keeps every trial in-bounds.
-        q = (1.0 + e) * tsel
-        j = np.clip(np.searchsorted(t, q, side="right") - 1, 0, t.size - 2)
-        w = np.clip((q - t[j]) / (t[j + 1] - t[j]), 0.0, 1.0)
-        trials = curf_full[:, j] * (1.0 - w) + curf_full[:, j + 1] * w
+        if mode == "bandlimited":
+            trials = (_bandlimited_operator((1.0 + e) * tsel, t) @ cur_t).T
+        else:
+            # Gather indices/weights of np.interp((1+e)*t, t, .) on the window,
+            # clamped at the grid ends exactly as np.interp clamps -- unreached
+            # in practice since _stretch_window keeps every trial in-bounds.
+            q = (1.0 + e) * tsel
+            j = np.clip(np.searchsorted(t, q, side="right") - 1, 0, t.size - 2)
+            w = np.clip((q - t[j]) / (t[j + 1] - t[j]), 0.0, 1.0)
+            trials = curf_full[:, j] * (1.0 - w) + curf_full[:, j + 1] * w
         trials = trials / (np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12)
         cc[:, ei] = trials @ refw
     return es, cc  # [ndays, n_eps]
@@ -532,14 +690,15 @@ def measure_stretching(
     eps_max: float = 0.06,
     n_eps: int = 161,
     prefiltered: bool = False,
+    interp: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Stretching dv/v: grid-search the stretch maximizing windowed correlation.
 
     ``ref`` is a single reference vector (fixed-reference scheme). ``branch``
     selects the causal, acausal, or both coda branches — measuring the two
     branches separately is the standard clock-error diagnostic. Returns the
-    per-day dv/v and the peak correlation coefficient. ``prefiltered`` is
-    forwarded to :func:`stretching_cc`.
+    per-day dv/v and the peak correlation coefficient. ``prefiltered`` and
+    ``interp`` are forwarded to :func:`stretching_cc`.
     """
     es, cc = stretching_cc(
         cur_mat,
@@ -552,6 +711,7 @@ def measure_stretching(
         eps_max=eps_max,
         n_eps=n_eps,
         prefiltered=prefiltered,
+        interp=interp,
     )
     return peak_dvv(es, cc)
 
@@ -601,6 +761,7 @@ def measure_stretching_trailing(
     eps_max: float = 0.06,
     n_eps: int = 161,
     prefiltered: bool = False,
+    interp: str = "auto",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized stretching against a trailing reference (previous ``ref_days``).
 
@@ -616,8 +777,9 @@ def measure_stretching_trailing(
     band-pass runs over the whole matrix in one FFT.
 
     Returns ``(dvv, cc)`` over the full length of ``cur_mat``; the ``ref_days``
-    warm-up epochs are NaN.
+    warm-up epochs are NaN. ``interp`` is as in :func:`stretching_cc`.
     """
+    mode = _resolve_interp(interp, band, fs)
     cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
     ndays, nlag = cur_mat.shape
     dvv = np.full(ndays, np.nan)
@@ -642,14 +804,19 @@ def measure_stretching_trailing(
 
     es = np.linspace(-eps_max, eps_max, n_eps)
     cc_img = np.empty((ndays - ref_days, n_eps))
+    if mode == "bandlimited":
+        cur_t = np.ascontiguousarray(curf.T)
     for ei, e in enumerate(es):
-        # Gather indices/weights of np.interp((1+e)*t, t, .) on the window,
-        # clamped at the grid ends exactly as np.interp clamps -- unreached
-        # in practice since _stretch_window keeps every trial in-bounds.
-        q = (1.0 + e) * tsel
-        j = np.clip(np.searchsorted(t, q, side="right") - 1, 0, t.size - 2)
-        w = np.clip((q - t[j]) / (t[j + 1] - t[j]), 0.0, 1.0)
-        trials = curf[:, j] * (1.0 - w) + curf[:, j + 1] * w
+        if mode == "bandlimited":
+            trials = (_bandlimited_operator((1.0 + e) * tsel, t) @ cur_t).T
+        else:
+            # Gather indices/weights of np.interp((1+e)*t, t, .) on the window,
+            # clamped at the grid ends exactly as np.interp clamps -- unreached
+            # in practice since _stretch_window keeps every trial in-bounds.
+            q = (1.0 + e) * tsel
+            j = np.clip(np.searchsorted(t, q, side="right") - 1, 0, t.size - 2)
+            w = np.clip((q - t[j]) / (t[j + 1] - t[j]), 0.0, 1.0)
+            trials = curf[:, j] * (1.0 - w) + curf[:, j + 1] * w
         trials = trials / (np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12)
         cc_img[:, ei] = np.einsum("ij,ij->i", trials, refw)
     dvv[ref_days:], cc_peak[ref_days:] = peak_dvv(es, cc_img)
@@ -918,6 +1085,7 @@ def measure_wts(
     w0: float = 6.0,
     eps_max: float = 0.06,
     n_eps: int = 121,
+    interp: str = "auto",
 ) -> np.ndarray:
     """WTS dv/v: stretching applied per scale of the wavelet transform.
 
@@ -927,8 +1095,9 @@ def measure_wts(
     (reference fixed, as in :func:`stretching_cc`) -- the stretch that best
     aligns them is found per scale and pooled, power-weighted (NoisePy
     ``wts_dvv``). Being a stretching variant it is robust to large dv/v,
-    like time-domain TS.
+    like time-domain TS. ``interp`` is as in :func:`stretching_cc`.
     """
+    mode = _resolve_interp(interp, band, fs)
     cur_mat = np.atleast_2d(cur_mat)
     reg, tt, freqs, _ = _cwt_setup(t, window, band, nfreq)
     wsel, _ = _stretch_window(tt, window, eps_max, branch="causal")
@@ -937,12 +1106,20 @@ def measure_wts(
     refbank = refbank / (np.linalg.norm(refbank, axis=1, keepdims=True) + 1e-12)
     es = np.linspace(-eps_max, eps_max, n_eps)
     ttsel = tt[wsel]
+    if mode == "bandlimited":
+        # One stacked [n_eps * n_win, n_tt] operator, built once for all days.
+        op = _bandlimited_operator(np.concatenate([(1.0 + e) * ttsel for e in es]), tt)
     out = np.full(cur_mat.shape[0], np.nan)
     for d in range(cur_mat.shape[0]):
         Wcur = _morlet_cwt(cur_mat[d, reg], fs, freqs, w0).real
         num = den = 0.0
         for k in range(freqs.size):
-            trials = np.stack([np.interp((1.0 + e) * ttsel, tt, Wcur[k]) for e in es])
+            if mode == "bandlimited":
+                trials = (op @ Wcur[k]).reshape(es.size, ttsel.size)
+            else:
+                trials = np.stack(
+                    [np.interp((1.0 + e) * ttsel, tt, Wcur[k]) for e in es]
+                )
             trials /= np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12
             cc = trials @ refbank[k]
             i = int(np.argmax(cc))
@@ -1046,19 +1223,26 @@ def make_freqdep_coda(
 
 
 def add_clock_drift(
-    ccfs: np.ndarray, t: np.ndarray, *, drift_s_per_day: float, onset_day: int = 0
+    ccfs: np.ndarray,
+    t: np.ndarray,
+    *,
+    drift_s_per_day: float,
+    onset_day: int = 0,
+    interp: str = "bandlimited",
 ) -> np.ndarray:
     """Inject a station-timing (clock) error: a growing shift of the whole CCF.
 
     A clock error delays the entire correlation by τ(day), moving the zero-lag
     peak. Unlike a velocity change it is a *constant* lag (independent of lapse),
     so it appears with opposite sign on the causal and acausal branches — the
-    diagnostic that separates it from a real dv/v.
+    diagnostic that separates it from a real dv/v. The shift uses the
+    band-limited kernel by default; ``interp='linear'`` gives the former
+    ``np.interp`` shift.
     """
     out = np.empty_like(ccfs)
     for d in range(ccfs.shape[0]):
         tau = drift_s_per_day * max(0, d - onset_day)
-        out[d] = np.interp(t - tau, t, ccfs[d])
+        out[d] = _resample(t - tau, t, ccfs[d], interp)
     return out
 
 

@@ -16,6 +16,22 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Band-limited resampling for stretching. Linear interpolation biased
+  dv/v above about 0.1 fs. On a closed-form 40-tone oracle at fs 50 Hz and
+  dv/v -0.1 %, the stretching estimator read 1.13x (8-16 Hz) and 1.34x
+  (11.3-20 Hz) the truth, and `impose_dvv` injected 0.78x and 0.56x of
+  the requested change in the same bands.
+  New `interp_bandlimited` (Kaiser-windowed sinc, 16 taps, error < 0.5 %
+  up to 0.8 Nyquist). `impose_dvv`, `impose_dvv_branch`, `add_clock_drift`,
+  `daily_ccfs` and `branch_daily_ccfs` use it by default; `interp="linear"`
+  restores the former output. `stretching_cc`, `measure_stretching`,
+  `measure_stretching_trailing` and `measure_wts` take
+  `interp="auto"|"linear"|"bandlimited"`; `auto` switches to band-limited
+  when `band[1] / fs > 0.05` and is bit-identical to the former code below.
+  Both oracle bands now recover with |gain - 1| < 0.002. Golden manifest
+  regenerated as version 4; public-case RMS moved by at most 0.09 %.
+  (C1)
+
 - Enlarge the calibration table, preserve nonzero Monte Carlo standard errors,
   correct abstract percent formatting, and keep the running title within the
   page margin. (FIG-03, FMT-01)
