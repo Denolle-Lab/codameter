@@ -29,10 +29,12 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   all-NaN row picked column 0 and read as `eps_to_dvv(-eps_max)`
   (+6.383 % at `eps_max = 0.06`). `_trailing_stack` and
   `measure_stretching_trailing` skip missing days (new `min_frac`, default
-  0.5); before, one NaN day entered the cumulative sum and every later
-  epoch read +6.383 % with NaN CC. `run_pipeline` builds its fixed and
-  generic moving references from days with data and sets epochs with a
-  missing stacked waveform to NaN, so `gate=False` no longer keeps them.
+  0.5, checked to lie in [0, 1]; with `k = 1` `_trailing_stack` returns a
+  row with any non-finite sample as all-NaN); before, one NaN day entered
+  the cumulative sum and every later epoch read +6.383 % with NaN CC.
+  `run_pipeline` builds its fixed and generic moving references from days
+  with data and sets epochs with a missing stacked waveform to NaN, so
+  `gate=False` no longer keeps them.
   Results on gap-free input are unchanged bit for bit.
 
 - Enlarge the calibration table, preserve nonzero Monte Carlo standard errors,

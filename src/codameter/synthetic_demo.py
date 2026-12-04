@@ -1468,14 +1468,20 @@ def _trailing_stack(ccfs: np.ndarray, k: int, min_frac: float = 0.5) -> np.ndarr
     this, one NaN day entered the cumulative sum and made every later stack
     NaN.)
     """
-    if k <= 1:
-        return ccfs
     if not 0.0 <= min_frac <= 1.0:
         raise ValueError(f"min_frac must lie in [0, 1], got {min_frac}")
+    ok = np.isfinite(ccfs).all(axis=1)
+    if k <= 1:
+        # No stacking: the input itself, with a partly non-finite row made
+        # all-NaN like any other missing day.
+        if ok.all():
+            return ccfs
+        out = np.array(ccfs, dtype=np.result_type(ccfs, np.float64))
+        out[~ok] = np.nan
+        return out
     # Trailing mean as a difference of float64 cumulative sums:
     # O(ndays * nlag) instead of O(ndays * k * nlag).
     ndays = ccfs.shape[0]
-    ok = np.isfinite(ccfs).all(axis=1)
     filled = ccfs if ok.all() else np.where(ok[:, None], ccfs, 0.0)
     csum = np.cumsum(filled, axis=0, dtype=np.float64)
     out = np.empty_like(csum)

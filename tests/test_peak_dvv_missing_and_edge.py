@@ -213,3 +213,27 @@ def test_moving_reference_rejects_min_frac_out_of_range(gappy, name, min_frac):
             ref_days=30,
             min_frac=min_frac,
         )
+
+
+@pytest.mark.parametrize("k", [1, 10])
+@pytest.mark.parametrize("min_frac", [-0.1, 1.5])
+def test_trailing_stack_rejects_min_frac_out_of_range(gappy, k, min_frac):
+    """min_frac is checked with or without stacking (k = 1 used to skip it)."""
+    _, _, ccfs, _ = gappy
+    with pytest.raises(ValueError, match="min_frac"):
+        _trailing_stack(ccfs[:40], k, min_frac=min_frac)
+
+
+def test_trailing_stack_no_stacking_partial_nan_row_is_missing(gappy):
+    """With k = 1 a row with any non-finite sample comes back all-NaN."""
+    _, _, ccfs, _ = gappy
+    # Gap-free input is returned as is.
+    assert _trailing_stack(ccfs, 1) is ccfs
+    part = ccfs[:40].copy()
+    part[7, 100] = np.nan
+    part[9, 3] = np.inf
+    out = _trailing_stack(part, 1)
+    assert np.isnan(out[[7, 9]]).all()
+    keep = np.setdiff1d(np.arange(40), [7, 9])
+    np.testing.assert_array_equal(out[keep], part[keep])
+    assert np.isinf(part[9, 3])  # the input is not modified
