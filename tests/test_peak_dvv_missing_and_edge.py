@@ -16,6 +16,7 @@ from codameter.synthetic_demo import (
     Synth,
     _trailing_stack,
     daily_ccfs,
+    dvv_search_bounds,
     eps_to_dvv,
     measure_stretching_trailing,
     peak_dvv,
@@ -113,3 +114,69 @@ def test_run_pipeline_missing_day_gate_false_is_nan(gappy, reference):
     assert np.isnan(dvv[80]) and not valid[80]
     assert not np.isclose(dvv[valid], EDGE_DVV).any()
     assert valid[81:].all()
+
+
+# ---------------------------------------------------------------------------
+# C3: grid-edge flags, edge guard and search bounds
+# ---------------------------------------------------------------------------
+ES03 = np.linspace(-0.03, 0.03, 241)
+
+
+def _edge_image():
+    """Rows peaked at column 0, at the last column, at column 2, and inside."""
+    n = ES03.size
+    cc = np.zeros((4, n))
+    cc[0, 0] = 1.0
+    cc[1, -1] = 1.0
+    cc[2, 2] = 1.0
+    cc[3, :] = np.exp(-(((ES03 - 0.01) / 0.004) ** 2))
+    return cc
+
+
+def test_dvv_search_bounds_are_asymmetric():
+    lo, hi = dvv_search_bounds(0.03)
+    assert lo == pytest.approx(-0.029126, abs=1e-6)
+    assert hi == pytest.approx(0.030928, abs=1e-6)
+    with pytest.raises(ValueError):
+        dvv_search_bounds(0.0)
+
+
+def test_peak_dvv_default_unchanged_at_edges():
+    cc = _edge_image()
+    dvv, pk = peak_dvv(ES03, cc)
+    lo, hi = dvv_search_bounds(0.03)
+    assert dvv[0] == pytest.approx(hi, abs=1e-12)  # column 0 -> +3.093 %
+    assert dvv[1] == pytest.approx(lo, abs=1e-12)  # last column -> -2.913 %
+    np.testing.assert_array_equal(pk, [1.0, 1.0, 1.0, cc[3].max()])
+
+
+def test_peak_dvv_flags_column_0_and_last_column():
+    cc = _edge_image()
+    dvv, pk, flags = peak_dvv(ES03, cc, return_flags=True)
+    np.testing.assert_array_equal(flags["at_edge"], [True, True, False, False])
+    np.testing.assert_array_equal(dvv, peak_dvv(ES03, cc)[0])
+
+
+def test_peak_dvv_edge_guard_masks_in_eps():
+    cc = _edge_image()
+    dvv, pk, flags = peak_dvv(ES03, cc, edge_guard=1, return_flags=True)
+    assert np.isnan(dvv[:2]).all() and np.isfinite(dvv[2:]).all()
+    np.testing.assert_array_equal(pk[:2], [1.0, 1.0])  # peak CC is kept
+    dvv3, _, flags3 = peak_dvv(ES03, cc, edge_guard=3, return_flags=True)
+    np.testing.assert_array_equal(flags3["at_edge"], [True, True, True, False])
+    assert np.isnan(dvv3[:3]).all() and np.isfinite(dvv3[3])
+    with pytest.raises(ValueError):
+        peak_dvv(ES03, cc, edge_guard=-1)
+
+
+def test_peak_dvv_second_peak_ratio():
+    n = ES03.size
+    two = np.exp(-(((ES03 - 0.01) / 0.002) ** 2))
+    two += 0.8 * np.exp(-(((ES03 + 0.01) / 0.002) ** 2))
+    one = np.exp(-(((ES03 - 0.01) / 0.004) ** 2))
+    cc = np.vstack([two, one, np.full(n, np.nan)])
+    _, _, flags = peak_dvv(ES03, cc, return_flags=True)
+    r = flags["second_peak_ratio"]
+    assert r[0] == pytest.approx(0.8, abs=1e-3)
+    assert np.isnan(r[1]) and np.isnan(r[2])
+    assert not flags["at_edge"][2]

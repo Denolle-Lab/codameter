@@ -8,6 +8,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `peak_dvv(edge_guard=0, return_flags=False)`: `return_flags=True` adds
+  per-row `at_edge` and `second_peak_ratio`; `edge_guard=g` returns NaN
+  dv/v for a peak within `g` grid steps of either end. New
+  `dvv_search_bounds(eps_max)` gives the asymmetric dv/v bounds of the
+  grid (-2.913 % and +3.093 % at `eps_max = 0.03`). Cut edge picks in
+  epsilon, never as `abs(dv/v) < eps_max`, which keeps one edge and drops
+  the other. Defaults leave every existing result unchanged.
+
 - `golden.advisory_case`: public seasonal development examples for all six
   applications, independent of private evaluation records. Advisor snippets
   use per-channel recovery, fixed scoring support, and report availability.

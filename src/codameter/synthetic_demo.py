@@ -41,6 +41,7 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal, overload
 
 import numpy as np
 
@@ -502,7 +503,53 @@ def dvv_to_epsilon(dvv):
     return -dvv / (1.0 + dvv)
 
 
-def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def dvv_search_bounds(eps_max: float) -> tuple[float, float]:
+    """The ``(lowest, highest)`` dv/v a stretching grid ``[-eps_max, eps_max]`` can return.
+
+    The map :func:`eps_to_dvv` is not odd, so the bounds are asymmetric: at
+    ``eps_max = 0.03`` they are -2.913 % (``eps = +eps_max``, the last grid
+    column) and +3.093 % (``eps = -eps_max``, column 0). A dv/v at either
+    bound is a grid-edge pick, i.e. the true peak may lie outside the grid.
+    Cut edge picks in epsilon (grid index, see ``peak_dvv(return_flags=True)``),
+    never as ``abs(dv/v) < eps_max``: that test keeps every -2.913 % edge pick
+    and drops every +3.093 % one, which biases the kept set negative.
+    """
+    if not eps_max > 0.0:
+        raise ValueError(f"eps_max must be positive, got {eps_max}")
+    return float(eps_to_dvv(eps_max)), float(eps_to_dvv(-eps_max))
+
+
+@overload
+def peak_dvv(
+    es: np.ndarray,
+    cc: np.ndarray,
+    *,
+    edge_guard: int = ...,
+    return_flags: Literal[False] = ...,
+) -> tuple[np.ndarray, np.ndarray]:
+    ...
+
+
+@overload
+def peak_dvv(
+    es: np.ndarray,
+    cc: np.ndarray,
+    *,
+    edge_guard: int = ...,
+    return_flags: Literal[True],
+) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    ...
+
+
+def peak_dvv(
+    es: np.ndarray,
+    cc: np.ndarray,
+    *,
+    edge_guard: int = 0,
+    return_flags: bool = False,
+) -> (
+    tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]
+):
     """Peak-pick a ``CC(epsilon, time)`` image → (dv/v per time, peak CC).
 
     Returns **physical dv/v** = ``-epsilon / (1 + epsilon)`` at the
@@ -518,9 +565,33 @@ def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     enforced, ``argmax`` of an all-NaN row picked column 0, so a missing day
     came back as the finite grid-edge value ``eps_to_dvv(-eps_max)``
     (+6.383 % at ``eps_max = 0.06``).
+
+    **Grid-edge picks.** A peak on the first or last grid column means the
+    true peak may lie outside ``[-eps_max, eps_max]``; its dv/v is a bound,
+    not a measurement. By default (``edge_guard=0``) such picks are returned
+    unchanged. With ``edge_guard = g >= 1`` a peak within ``g`` grid steps of
+    either end (columns ``0 .. g-1`` and ``n-g .. n-1``) returns NaN dv/v;
+    its peak CC is kept. Cut edge picks in epsilon, as here, never as
+    ``abs(dv/v) < eps_max``: the dv/v bounds are asymmetric (-2.913 % and
+    +3.093 % at ``eps_max = 0.03``, see :func:`dvv_search_bounds`), so that
+    test keeps one edge and drops the other.
+
+    With ``return_flags=True`` a third item is returned, a dict of per-row
+    arrays:
+
+    - ``at_edge`` (bool): the peak lies in the guarded columns, or on column
+      0 or ``n-1`` when ``edge_guard=0``. False for non-finite rows.
+    - ``second_peak_ratio`` (float): the highest other local maximum of the
+      row (an end column counts when it exceeds its one neighbour) divided by
+      the peak CC. Near 1 means an ambiguous pick, e.g. a cycle skip. NaN when
+      the row has no other local maximum or is non-finite. Meaningful for a
+      positive peak CC only.
     """
+    edge_guard = int(edge_guard)
+    if edge_guard < 0:
+        raise ValueError(f"edge_guard must be >= 0, got {edge_guard}")
     cc = np.atleast_2d(np.asarray(cc, dtype=float))
-    ndays = cc.shape[0]
+    ndays, n_eps = cc.shape
     ok = np.isfinite(cc).all(axis=1)
     idx = np.argmax(np.where(ok[:, None], cc, -np.inf), axis=1)
     de = es[1] - es[0]
@@ -530,7 +601,27 @@ def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         i = idx[d]
         eps[d] = es[i] + _parabolic(cc[d], i) * de
         peak[d] = cc[d, i]
-    return eps_to_dvv(eps), peak
+    margin = max(edge_guard, 1)
+    at_edge = ok & ((idx < margin) | (idx > n_eps - 1 - margin))
+    if edge_guard > 0:
+        eps[at_edge] = np.nan
+    dvv = eps_to_dvv(eps)
+    if not return_flags:
+        return dvv, peak
+    # Local maxima: interior columns above the left and not below the right
+    # neighbour; end columns above their single neighbour.
+    lmax = np.zeros(cc.shape, dtype=bool)
+    if n_eps >= 2:
+        lmax[:, 1:-1] = (cc[:, 1:-1] > cc[:, :-2]) & (cc[:, 1:-1] >= cc[:, 2:])
+        lmax[:, 0] = cc[:, 0] > cc[:, 1]
+        lmax[:, -1] = cc[:, -1] > cc[:, -2]
+    lmax[np.arange(ndays), idx] = False
+    lmax &= ok[:, None]
+    other = np.where(lmax, cc, -np.inf).max(axis=1)
+    ratio = np.full(ndays, np.nan)
+    has = np.isfinite(other)
+    ratio[has] = other[has] / peak[has]
+    return dvv, peak, {"at_edge": at_edge, "second_peak_ratio": ratio}
 
 
 def measure_stretching(
