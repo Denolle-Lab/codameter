@@ -373,8 +373,10 @@ def _stretch_window(
     changing valid-support size cannot spuriously change which epsilon
     looks like the best-correlated one.
 
-    A window holding fewer than ``min_samples`` samples (both branches
-    counted) raises ``ValueError``. With one or two samples the normalised
+    A window holding fewer than ``min_samples`` samples on the selected
+    ``branch`` raises ``ValueError``: with ``branch="both"`` the samples of
+    both lag signs are counted together, with ``"causal"`` or ``"acausal"``
+    only that side is counted. With one or two samples the normalised
     correlation is 1 for almost any trial epsilon, so the peak picker would
     return an arbitrary dv/v at cc = 1 instead of failing.
 
