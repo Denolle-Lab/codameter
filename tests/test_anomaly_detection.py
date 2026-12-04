@@ -1,0 +1,137 @@
+"""Phase 5 transient detector and Ljung-Box test.
+
+The detector used to score each sample against a centred rolling window.
+A box or a step then entered its own mean and standard deviation, and with
+the Phase 5 defaults no box was detected at any amplitude up to 1000 sigma.
+These tests pin the trailing-baseline behaviour.
+"""
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+from codameter.anomaly.detection import (
+    detect_anomalies,
+    ljung_box_test,
+    transient_segments,
+)
+from scipy import stats
+
+N_SAMPLES = 600
+ONSET = 300
+
+
+def _ar1(rng: np.random.Generator, phi: float, n: int) -> np.ndarray:
+    e = rng.standard_normal(n)
+    x = np.empty(n)
+    x[0] = e[0] / np.sqrt(1.0 - phi**2)
+    for k in range(1, n):
+        x[k] = phi * x[k - 1] + e[k]
+    return x
+
+
+def _overlaps(seg, start: int, stop: int) -> bool:
+    return seg.onset_index < stop and seg.end_index >= start
+
+
+class TestTransientSegments:
+    @pytest.mark.parametrize("length", [7, 30, 90])
+    def test_ten_sigma_box_detected(self, length):
+        rng = np.random.default_rng(0)
+        for _ in range(50):
+            x = rng.standard_normal(N_SAMPLES)
+            x[ONSET : ONSET + length] += 10.0
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                segs = transient_segments(x)
+            hits = [s for s in segs if _overlaps(s, ONSET, ONSET + length)]
+            assert len(hits) == 1
+            seg = hits[0]
+            assert seg.sign == 1
+            assert abs(seg.onset_index - ONSET) <= 1
+            assert abs(seg.duration_samples - length) <= 2
+            assert seg.peak_zscore > 5.0
+
+    def test_no_opposite_segment_after_box(self):
+        """The return to the pre-event level is not a second transient."""
+        rng = np.random.default_rng(1)
+        for _ in range(50):
+            x = rng.standard_normal(N_SAMPLES)
+            x[ONSET : ONSET + 90] += 10.0
+            segs = transient_segments(x)
+            assert [s.sign for s in segs] == [1]
+
+    def test_step_is_one_segment_to_the_end(self):
+        rng = np.random.default_rng(2)
+        x = rng.standard_normal(N_SAMPLES)
+        x[ONSET:] -= 10.0
+        segs = transient_segments(x)
+        assert len(segs) == 1
+        assert segs[0].sign == -1
+        assert abs(segs[0].onset_index - ONSET) <= 1
+        assert segs[0].end_index >= N_SAMPLES - 3
+
+    def test_white_noise_false_alarm_rate_bounded(self):
+        rng = np.random.default_rng(3)
+        flagged = 0
+        for _ in range(200):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                segs = transient_segments(rng.standard_normal(N_SAMPLES))
+            flagged += len(segs) > 0
+        # Expected rate is far below 1 %; allow 2 of 200.
+        assert flagged <= 2
+
+    def test_nan_samples_do_not_break_detection(self):
+        rng = np.random.default_rng(4)
+        x = rng.standard_normal(N_SAMPLES)
+        x[ONSET : ONSET + 30] += 10.0
+        x[100:110] = np.nan
+        segs = transient_segments(x)
+        assert len(segs) == 1
+        assert abs(segs[0].onset_index - ONSET) <= 1
+
+    def test_autocorrelated_residual_warns(self):
+        rng = np.random.default_rng(5)
+        with pytest.warns(UserWarning, match="lag-1 autocorrelation outside"):
+            transient_segments(_ar1(rng, 0.8, N_SAMPLES))
+
+    def test_negative_guard_rejected(self):
+        with pytest.raises(ValueError, match="guard"):
+            transient_segments(np.zeros(100), guard=-1)
+
+
+class TestDetectAnomalies:
+    def test_phase5_defaults_detect_box_with_timestamps(self):
+        rng = np.random.default_rng(6)
+        idx = pd.date_range("2020-01-01", periods=N_SAMPLES, freq="D")
+        x = rng.standard_normal(N_SAMPLES)
+        x[ONSET : ONSET + 30] += 10.0
+        report = detect_anomalies(pd.Series(x, index=idx))
+        assert report.n_transients == 1
+        seg = report.transients[0]
+        assert abs((seg.onset_time - idx[ONSET]).days) <= 1
+        assert report.metadata["guard"] == 7
+        assert report.metadata["baseline"] == "trailing_median_mad"
+        assert abs(report.metadata["residual_lag1_autocorr"]) < 0.3
+
+
+class TestLjungBox:
+    def test_n_fitted_reduces_degrees_of_freedom(self):
+        rng = np.random.default_rng(7)
+        r = _ar1(rng, 0.2, 400)
+        q0, p0 = ljung_box_test(r, n_lags=20)
+        q2, p2 = ljung_box_test(r, n_lags=20, n_fitted=2)
+        assert q2 == q0
+        assert p0 == pytest.approx(1.0 - stats.chi2.cdf(q0, df=20))
+        assert p2 == pytest.approx(1.0 - stats.chi2.cdf(q0, df=18))
+        assert p2 < p0
+
+    @pytest.mark.parametrize("n_fitted", [-1, 20, 25])
+    def test_invalid_n_fitted_rejected(self, n_fitted):
+        with pytest.raises(ValueError, match="n_fitted"):
+            ljung_box_test(
+                np.random.default_rng(8).standard_normal(400), n_fitted=n_fitted
+            )

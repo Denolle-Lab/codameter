@@ -128,3 +128,18 @@ matrix size manageable. If you pass a model whose last layer is
 unrealistically thin (i.e., not actually a half-space), you will get
 unexpected truncation. Always make the last layer thick (~50 km is
 conventional in the example configs).
+
+---
+
+## Phase 5 transient threshold assumes independent residuals
+
+`anomaly.detection.transient_segments` flags runs of at least 7 samples
+beyond 3 sigma of a trailing median/MAD baseline. The threshold is fixed.
+It holds for white residuals: no segment in 200 white-noise series of
+600 samples. It over-flags correlated residuals: 600-sample AR(1) series
+with no transient are flagged in 1 of 200 draws at phi 0.5 and in 108 of
+200 at phi 0.8. The detector warns when the lag-1 autocorrelation outside
+the detected segments exceeds 0.3. It does not yet calibrate the
+threshold empirically, for example by a block bootstrap of pre-event
+residuals. Until it does, treat segments from correlated residuals as
+candidates.
