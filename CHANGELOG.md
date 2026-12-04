@@ -37,6 +37,35 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   `gate=False` no longer keeps them.
   Results on gap-free input are unchanged bit for bit.
 
+- Phase 5 transient detection scored each sample against a centred
+  30-sample window, so a box or step entered its own baseline. With the
+  Phase 5 defaults, 0 of 200 boxes were detected at any amplitude up to
+  1000 sigma. `transient_segments` now uses a trailing median/MAD baseline
+  with a guard gap (default `min_length`), freezes the baseline at onset,
+  and leaves detected samples out of later baselines. A segment opens after
+  `min_length` samples in a row beyond the threshold and closes when most
+  of the next `min_length` samples are back inside; NaN samples are
+  skipped. Samples with fewer than 15 trailing samples (the first 22 with
+  the defaults) are not scored. A 10 sigma box is detected in 200 of 200
+  draws; white noise gives no segment in 200 draws. A `UserWarning` is
+  issued when the residual lag-1 autocorrelation outside the segments
+  exceeds 0.3. `ljung_box_test` and `detect_anomalies` accept `n_fitted`.
+  `AnomalyReport.to_dict` now includes `metadata`. `transient_segments` now
+  requires `rolling_window >= 2` (it raises `ValueError` for 1) and integer
+  `min_length`, `rolling_window` and `guard`, and `ljung_box_test` requires integer `n_fitted` (both raise
+  `TypeError` otherwise). `rolling_zscore` is unchanged. (C4)
+
+- `coda_window_from_envelope` no longer returns a zero-length or
+  one-sample window. It raises `ValueError` when `floor_window` misses the
+  positive-lag support, and names the max lag. The envelope roll-off over
+  the last `(n - 1) // 2` samples of the `n`-sample boxcar (about
+  `smooth_s / 2` s) is excluded from the floor. New `min_cycles`
+  (default 3) makes the window span at least 3 periods of `band[0]`, with a
+  warning; `band[0] <= 0` or `min_cycles <= 0` raises. `_stretch_window`
+  raises below `min_samples` (default 8). Before, window (3, 3) gave dv/v
+  +3.35 to +3.81 % at cc 1.000 for a -0.5 % truth. The demo_15 window ends
+  move by 0.02 to 0.04 s; quoted values unchanged.
+
 - Enlarge the calibration table, preserve nonzero Monte Carlo standard errors,
   correct abstract percent formatting, and keep the running title within the
   page margin. (FIG-03, FMT-01)
