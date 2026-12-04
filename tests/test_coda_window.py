@@ -90,6 +90,53 @@ def test_min_cycles_past_max_lag_raises():
         )
 
 
+@pytest.mark.parametrize(
+    "smooth_s, n_edge", [(0.03, 0), (0.04, 0), (0.06, 1), (1.5, 37)]
+)
+def test_rolloff_exclusion_matches_convolution_edge(smooth_s, n_edge):
+    """Only the last (n - 1) // 2 envelope samples see the zero padding.
+
+    The floor may use the sample just before them: a floor_window holding
+    only that sample is accepted, and only those samples differ from the
+    same boxcar run over the trace extended with more data.
+    """
+    t, x = _acf(25.0, 0.7, 0)
+    n = max(1, int(smooth_s * FS))
+    assert (n - 1) // 2 == n_edge
+    tail = np.abs(np.random.default_rng(3).standard_normal(n)) + 1.0
+    env = _envelope(x, FS, smooth_s=smooth_s)
+    env_ext = np.convolve(
+        np.concatenate([np.abs(x), tail]), np.ones(n) / n, mode="same"
+    )
+    # Same centring offset because the kernel is unchanged.
+    env_ext = env_ext[: x.size]
+    differs = ~np.isclose(env, env_ext)
+    assert int(differs.sum()) == n_edge
+    t_last = t[t.size - 1 - n_edge]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        t0, t1 = coda_window_from_envelope(
+            t, x, FS, (1.0, 4.0), smooth_s=smooth_s, floor_window=(t_last, 30.0)
+        )
+    assert t1 > t0
+
+
+@pytest.mark.parametrize("fmin", [0.0, -1.0])
+def test_nonpositive_band_low_edge_raises(fmin):
+    """band[0] = 0 divided by zero; band[0] < 0 put the min_cycles end early."""
+    t, x = _acf(25.0, 0.7, 0)
+    with pytest.raises(ValueError, match="band\\[0\\] must be positive"):
+        coda_window_from_envelope(t, x, FS, (fmin, 4.0), floor_window=(15.0, 24.0))
+
+
+@pytest.mark.parametrize("min_cycles", [0.0, -3.0])
+def test_nonpositive_min_cycles_raises(min_cycles):
+    """min_cycles <= 0 silently returned the zero-length window (3, 3)."""
+    t, x = _acf(60.0, 0.7, 0)
+    with pytest.raises(ValueError, match="min_cycles must be positive"):
+        coda_window_from_envelope(t, x, FS, (8.0, 16.0), min_cycles=min_cycles)
+
+
 @pytest.mark.parametrize("window", [(3.0, 3.0), (3.0, 3.01), (3.0, 3.04)])
 def test_stretch_window_rejects_short_window(window):
     """2, 2 and 6 samples (both branches) are below min_samples = 8."""

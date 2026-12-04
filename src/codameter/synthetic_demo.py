@@ -1402,9 +1402,10 @@ def coda_window_from_envelope(
     frequency and a *longer* one at low frequency without being told the band
     in advance -- it discovers the covariation from the data.
 
-    The smoothed envelope is a ``mode="same"`` boxcar of width ``smooth_s``,
-    so its last ``smooth_s / 2`` seconds roll off against the zero padding.
-    That stretch is excluded from the floor estimate. ``ValueError`` is
+    The smoothed envelope is a ``mode="same"`` boxcar of ``n`` samples
+    (``n = max(1, int(smooth_s * fs))``), so its last ``(n - 1) // 2``
+    samples (about ``smooth_s / 2`` seconds) roll off against the zero
+    padding. Those samples are excluded from the floor estimate. ``ValueError`` is
     raised when ``floor_window`` does not overlap the remaining positive-lag
     support (for example the default ``(40, 50)`` on a trace with a 25 s max
     lag); pass a ``floor_window`` inside the trace instead.
@@ -1413,16 +1414,25 @@ def coda_window_from_envelope(
     When the envelope already sits on the floor at ``t_start`` (short,
     strongly attenuated high-frequency coda), the window end is pushed to
     ``t_start + min_cycles / band[0]`` with a ``UserWarning``. ``ValueError``
-    is raised if that end lies past the trace's max lag.
+    is raised if that end lies past the trace's max lag. ``ValueError`` is
+    also raised when ``band[0]`` or ``min_cycles`` is not positive, since
+    either would disable that guard.
     """
+    if not band[0] > 0:
+        raise ValueError(f"band[0] must be positive, got {band[0]!r} Hz")
+    if not min_cycles > 0:
+        raise ValueError(f"min_cycles must be positive, got {min_cycles!r}")
     bp = bandpass(ref, fs, *band)
     env = _envelope(bp, fs, smooth_s=smooth_s)
     pos = t >= 0
     tp, envp = t[pos], env[pos]
     t_max = float(tp[-1])
-    # mode="same" convolution: the last smooth_s/2 seconds see zero padding.
-    t_floor_max = t_max - 0.5 * max(1, int(smooth_s * fs)) / fs
-    fmask = (tp >= floor_window[0]) & (tp <= floor_window[1]) & (tp <= t_floor_max)
+    # mode="same" boxcar of n samples (as in _envelope): the last (n - 1) // 2
+    # output samples see the zero padding past the trace end.
+    n_edge = (max(1, int(smooth_s * fs)) - 1) // 2
+    unpadded = np.arange(tp.size) < tp.size - n_edge
+    t_floor_max = t_max - n_edge / fs
+    fmask = (tp >= floor_window[0]) & (tp <= floor_window[1]) & unpadded
     if not fmask.any():
         raise ValueError(
             f"floor_window {tuple(floor_window)} does not overlap the "
