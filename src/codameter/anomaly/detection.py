@@ -428,15 +428,19 @@ def transient_segments(
     before it, with sigma = 1.4826 * MAD. A candidate opens at the first
     sample with ``|z| >= z_threshold``. Its baseline is then frozen, and
     it becomes a segment once ``min_length`` samples in a row lie
-    ``z_threshold`` sigma from that baseline on the same side. The segment
-    then closes only after ``min_length`` samples in a row fall back
-    inside the threshold (or cross to the other side); it ends at the last
-    sample beyond the threshold, so short dips do not split one event into
-    several. NaN samples are skipped: they neither open, extend nor close
-    a segment. Samples of a kept segment are left out of every later
-    baseline, so the return to the pre-event level after a box is not
-    flagged as a second, opposite transient. A permanent step is reported
-    as one segment that runs to the end of the series.
+    ``z_threshold`` sigma from that baseline on the same side. After that,
+    at each sample that falls back inside the threshold (or crosses to the
+    other side), the next ``min_length`` finite samples, that one included
+    (fewer at the end of the series), are counted: the segment continues
+    if more than half of them are beyond the threshold on the side of the
+    onset, and otherwise closes at the last sample beyond it. With
+    ``min_length=7`` an isolated dip of up to 3 samples does not split one
+    event, while a dip of 4 or more closes the segment. NaN samples are
+    skipped: they neither open, extend nor close a segment. Samples of a
+    kept segment are left out of every later baseline, so the return to
+    the pre-event level after a box is not flagged as a second, opposite
+    transient. A permanent step is reported as one segment that runs to
+    the end of the series.
 
     A sample is scored only when at least ``max(rolling_window // 2, 2)``
     finite samples (15 with the defaults) precede it by more than

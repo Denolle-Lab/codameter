@@ -158,6 +158,24 @@ class TestTransientSegments:
         assert counts[1] >= 90
         assert max(n_segments) <= 2
 
+    @pytest.mark.parametrize("dip", [1, 3, 4, 6])
+    def test_segment_closes_when_most_of_next_window_is_inside(self, dip):
+        """The docstring rule: with min_length 7, an isolated dip of up to
+        3 samples back inside the threshold keeps one segment; a dip of 4
+        or more (fewer than min_length in a row) closes it."""
+        rng = np.random.default_rng(2026)
+        x = rng.standard_normal(N_SAMPLES)
+        x[ONSET : ONSET + 100] += 10.0
+        x[ONSET + 40 : ONSET + 40 + dip] = 0.0
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            segs = transient_segments(x, min_length=7)
+        spans = [(s.onset_index, s.end_index) for s in segs]
+        if dip <= 3:
+            assert spans == [(ONSET, ONSET + 99)]
+        else:
+            assert spans == [(ONSET, ONSET + 39), (ONSET + 40 + dip, ONSET + 99)]
+
     def test_negative_guard_rejected(self):
         with pytest.raises(ValueError, match="guard"):
             transient_segments(np.zeros(100), guard=-1)
