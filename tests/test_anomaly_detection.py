@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from codameter.anomaly.detection import (
+    _lag1_autocorr,
     detect_anomalies,
     ljung_box_test,
     transient_segments,
@@ -198,6 +199,37 @@ class TestDetectAnomalies:
         with pytest.warns(UserWarning, match="lag-1") as record:
             detect_anomalies(_ar1(rng, 0.8, N_SAMPLES))
         assert record[0].filename == __file__
+
+
+class TestLag1Autocorr:
+    def test_gaps_keep_value_in_unit_interval(self):
+        """Gaps used to inflate the value by (finite samples / pairs).
+
+        This series has 9 finite samples and 2 adjacent pairs, and the
+        old estimator returned 2.0.
+        """
+        nan = np.nan
+        x = np.array([1.0, 1.0, nan, 0, nan, 0, nan, 0, nan, 0, nan, -1.0, -1.0])
+        assert _lag1_autocorr(x) == pytest.approx(1.0)
+
+    def test_random_gappy_series_bounded(self):
+        rng = np.random.default_rng(21)
+        vals = []
+        for _ in range(2000):
+            n = int(rng.integers(4, 30))
+            y = rng.standard_normal(n)
+            y[rng.random(n) < rng.random()] = np.nan
+            vals.append(_lag1_autocorr(y))
+        vals = np.array(vals)
+        vals = vals[np.isfinite(vals)]
+        assert np.all(np.abs(vals) <= 1.0 + 1e-12)
+
+    def test_gap_free_ar1_matches_sample_autocorrelation(self):
+        rng = np.random.default_rng(22)
+        x = _ar1(rng, 0.8, N_SAMPLES)
+        d = x - x.mean()
+        ref = np.dot(d[1:], d[:-1]) / np.dot(d, d)
+        assert _lag1_autocorr(x) == pytest.approx(ref, abs=0.01)
 
 
 class TestLjungBox:

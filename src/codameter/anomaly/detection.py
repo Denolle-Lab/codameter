@@ -260,20 +260,23 @@ def _trailing_baseline(
 def _lag1_autocorr(x: np.ndarray) -> float:
     """Lag-1 sample autocorrelation of ``x``, ignoring non-finite samples.
 
-    Only pairs of adjacent finite samples enter the numerator, so a gap
-    does not join the samples on either side of it.
+    Only pairs of adjacent finite samples enter, so a gap does not join
+    the samples on either side of it. Deviations are taken from the mean
+    of all finite samples, and the lag-1 sum is divided by the root of the
+    two sums of squares over the same pairs, which keeps the value in
+    [-1, 1] however many samples the gaps remove.
     """
     x = np.asarray(x, dtype=float)
     ok = np.isfinite(x)
     if ok.sum() < 3:
         return float("nan")
     d = np.where(ok, x - x[ok].mean(), 0.0)
-    var = float(np.dot(d, d))
-    if var == 0:
-        return 0.0
     pair = ok[1:] & ok[:-1]
-    num = float(np.dot(d[1:][pair], d[:-1][pair]))
-    return float(num / var * ok.sum() / max(int(pair.sum()), 1))
+    lead, lag = d[1:][pair], d[:-1][pair]
+    den = float(np.sqrt(np.dot(lead, lead) * np.dot(lag, lag)))
+    if den == 0:
+        return 0.0
+    return float(np.dot(lead, lag) / den)
 
 
 def _background(r: np.ndarray, segments: list[TransientSegment]) -> np.ndarray:
