@@ -8,6 +8,14 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Added
 
+- `peak_dvv(edge_guard=0, return_flags=False)`: `return_flags=True` adds
+  per-row `at_edge` and `second_peak_ratio`; `edge_guard=g` returns NaN
+  dv/v for a peak within `g` grid steps of either end. New
+  `dvv_search_bounds(eps_max)` gives the asymmetric dv/v bounds of the
+  grid (-2.913 % and +3.093 % at `eps_max = 0.03`). Cut edge picks in
+  epsilon, never as `abs(dv/v) < eps_max`, which keeps one edge and drops
+  the other. Defaults leave every existing result unchanged.
+
 - `golden.advisory_case`: public seasonal development examples for all six
   applications, independent of private evaluation records. Advisor snippets
   use per-channel recovery, fixed scoring support, and report availability.
@@ -15,6 +23,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   or statistical equivalence from one seeded RMS comparison. (AG-01/02/03)
 
 ### Fixed
+
+- A missing day no longer becomes a finite dv/v. `peak_dvv` returns NaN
+  dv/v and NaN peak CC for any CC row with a non-finite value; before, an
+  all-NaN row picked column 0 and read as `eps_to_dvv(-eps_max)`
+  (+6.383 % at `eps_max = 0.06`). `_trailing_stack` and
+  `measure_stretching_trailing` skip missing days (new `min_frac`, default
+  0.5, checked to lie in [0, 1]; with `k = 1` `_trailing_stack` returns a
+  row with any non-finite sample as all-NaN); before, one NaN day entered
+  the cumulative sum and every later epoch read +6.383 % with NaN CC.
+  `run_pipeline` builds its fixed and generic moving references from days
+  with data and sets epochs with a missing stacked waveform to NaN, so
+  `gate=False` no longer keeps them.
+  Results on gap-free input are unchanged bit for bit.
 
 - Phase 5 transient detection scored each sample against a centred
   30-sample window, so a box or step entered its own baseline. With the
