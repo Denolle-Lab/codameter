@@ -44,6 +44,9 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   NaN, the window keeps the 16-tap kernel inside the trace, and a warning
   is raised when `band[1] / fs` exceeds 0.4. `run_pipeline` reads an
   optional `cfg["interp"]` and `measure_inversion` takes `interp`.
+  Every generated figure except `demo_5_window_band` and
+  `realdata_1_validation` is regenerated with its sidecars, because the
+  synthetic correlations now come from the band-limited `impose_dvv`.
   (C1)
 
 - A missing day no longer becomes a finite dv/v. `peak_dvv` returns NaN
