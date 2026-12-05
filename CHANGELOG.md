@@ -41,7 +41,8 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
   Float32 lag axes are accepted (rounding up to about 1e-4 dt); under
   `auto` an irregular axis falls back to linear with a warning. Complex
   input keeps its imaginary part, on-grid queries stay exact next to a
-  NaN, the window keeps the 16-tap kernel inside the trace, and a warning
+  NaN (also at the samples of a float32 or slightly irregular axis), the
+  window keeps the 16-tap kernel inside the trace, and a warning
   is raised when `band[1] / fs` exceeds 0.4. `run_pipeline` reads an
   optional `cfg["interp"]` and `measure_inversion` takes `interp`.
   Every generated figure except `demo_5_window_band` and

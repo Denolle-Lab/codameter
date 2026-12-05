@@ -238,6 +238,17 @@ def _uniform_grid(t: np.ndarray) -> tuple[float, float]:
     read from HDF5, ASDF or zarr) carry rounding of up to about 1e-4 dt per
     sample; they are accepted and treated as the exact uniform grid.
     """
+    t0, dt, _ = _grid_fit(t)
+    return t0, dt
+
+
+def _grid_fit(t: np.ndarray) -> tuple[float, float, float]:
+    """:func:`_uniform_grid` plus ``snap``, the on-grid tolerance in samples.
+
+    ``snap`` is 1e-9 plus the largest departure of ``t`` from its uniform
+    line, in samples, so a query at one of the axis' own samples is taken
+    as on-grid even when the axis is float32 or slightly irregular.
+    """
     t_in = np.asarray(t)
     t = t_in.astype(np.float64)
     if t.ndim != 1 or t.size < 2:
@@ -260,7 +271,7 @@ def _uniform_grid(t: np.ndarray) -> tuple[float, float]:
             f"axis (largest departure {resid / dt:.2g} dt); pass "
             "interp='linear' for an irregular axis"
         )
-    return float(t[0]), float(dt)
+    return float(t[0]), float(dt), 1e-9 + float(resid / dt)
 
 
 def _is_uniform(t: np.ndarray) -> bool:
@@ -287,7 +298,7 @@ def _kaiser_table() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _bandlimited_taps(
-    pos: np.ndarray, n: int
+    pos: np.ndarray, n: int, snap: float = 1e-9
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Tap indices, weights and on-grid mask for fractional positions ``pos``.
 
@@ -295,11 +306,12 @@ def _bandlimited_taps(
     the signal is extended by its end values, the same convention as
     ``np.interp``. At integer positions (``exact`` True) the weights are
     exactly one tap of 1.0, so a zero shift returns the input unchanged.
+    Positions within ``snap`` samples of an integer count as integer.
     """
     pos = np.clip(np.asarray(pos, float), 0.0, n - 1.0)
-    # Snap positions within float rounding of a sample onto it.
+    # Snap positions within the axis' rounding of a sample onto it.
     near = np.round(pos)
-    pos = np.where(np.abs(pos - near) < 1e-9, near, pos)
+    pos = np.where(np.abs(pos - near) <= snap, near, pos)
     j0 = np.floor(pos)
     mu = pos - j0
     k = np.arange(-_BL_HALF + 1, _BL_HALF + 1)
@@ -323,8 +335,8 @@ def _bandlimited_operator(tq: np.ndarray, t: np.ndarray):
     """Sparse ``[len(tq), len(t)]`` matrix resampling a trace on ``t`` at ``tq``."""
     from scipy.sparse import csr_matrix
 
-    t0, dt = _uniform_grid(t)
-    idx, w, _ = _bandlimited_taps((np.asarray(tq, float) - t0) / dt, t.size)
+    t0, dt, snap = _grid_fit(t)
+    idx, w, _ = _bandlimited_taps((np.asarray(tq, float) - t0) / dt, t.size, snap)
     rows = np.repeat(np.arange(idx.shape[0]), idx.shape[1])
     op = csr_matrix((w.ravel(), (rows, idx.ravel())), shape=(idx.shape[0], t.size))
     # Drop the zero weights of on-grid rows, so a NaN in a neighbouring
@@ -355,9 +367,9 @@ def interp_bandlimited(tq: np.ndarray, t: np.ndarray, x: np.ndarray) -> np.ndarr
     """
     x = np.asarray(x)
     x = x.astype(np.result_type(x, float), copy=False)
-    t0, dt = _uniform_grid(t)
+    t0, dt, snap = _grid_fit(t)
     tq = np.asarray(tq, float)
-    idx, w, exact = _bandlimited_taps((tq.ravel() - t0) / dt, t.size)
+    idx, w, exact = _bandlimited_taps((tq.ravel() - t0) / dt, t.size, snap)
     out = np.einsum("...qk,qk->...q", x[..., idx], w)
     # On-grid rows become a plain gather, so NaNs nearby cannot reach them.
     if exact.any():

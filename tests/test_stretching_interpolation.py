@@ -30,6 +30,7 @@ import pytest
 from codameter.synthetic_demo import (
     _BL_HALF,
     Synth,
+    _bandlimited_operator,
     _stretch_select,
     _stretch_window,
     _window_mask,
@@ -326,6 +327,32 @@ def test_float32_lag_axis_is_accepted():
     assert rec32[0] == pytest.approx(rec64[0], abs=1e-6)
     long32 = (np.arange(-150000, 150001) / FS).astype(np.float32)  # +/-3000 s
     assert interp_bandlimited(long32[:5], long32, np.ones(long32.size)).size == 5
+
+
+@pytest.mark.parametrize("axis", ["float32", "jittered"])
+def test_own_samples_are_exact_on_accepted_axes(axis):
+    """A query at the axis' own samples is a gather on any axis that is accepted.
+
+    Float32 lags sit up to about 1e-4 dt off the uniform line, and an
+    accepted float64 axis may sit up to 1e-3 dt off it. Snapping only within
+    1e-9 samples left those queries interpolated: impose_dvv(dvv=0) moved the
+    trace by up to 4e-4 and one NaN spread to 17 samples (#56, Copilot).
+    """
+    t = np.arange(-2500, 2501) / FS
+    if axis == "float32":
+        tt = t.astype(np.float32)
+    else:
+        tt = t + np.random.default_rng(4).uniform(-5e-4, 5e-4, t.size) / FS
+    x = np.random.default_rng(5).standard_normal(t.size)
+    np.testing.assert_array_equal(interp_bandlimited(tt, tt, x), x)
+    np.testing.assert_array_equal(impose_dvv(x, tt, 0.0), x)
+    xn = x.copy()
+    xn[2500] = np.nan
+    assert np.isnan(interp_bandlimited(tt, tt, xn)).sum() == 1
+    op = _bandlimited_operator(np.asarray(tt, float), tt)
+    assert np.isnan(op @ xn).sum() == 1
+    # Off-grid queries are still interpolated.
+    assert not np.array_equal(impose_dvv(x, tt, 0.001), x)
 
 
 def test_auto_falls_back_to_linear_on_irregular_axis():
