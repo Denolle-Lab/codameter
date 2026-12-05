@@ -77,8 +77,9 @@ CACHE_DIR = DATA_DIR / "cache"
 # frozen "expected" metrics (e.g. the current-vs-reference interpolation
 # fix below) -- forces per-user caches to regenerate rather than silently
 # comparing against stale expectations. Not bumped for the v0.4.0 sign-flip
-# itself; see CHANGELOG.md.
-MANIFEST_VERSION = 3
+# itself; see CHANGELOG.md. Version 4: band-limited impose_dvv and
+# interp="auto" in the stretching estimators.
+MANIFEST_VERSION = 4
 
 # Whether DATA_DIR is the regenerable per-user cache (pip-installed, no source
 # tree, no explicit override) as opposed to an authoritative committed source or

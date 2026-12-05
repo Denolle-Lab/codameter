@@ -24,6 +24,32 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ### Fixed
 
+- Band-limited resampling for stretching. Linear interpolation biased
+  dv/v above about 0.1 fs. On a closed-form 40-tone oracle at fs 50 Hz and
+  dv/v -0.1 %, the stretching estimator read 1.13x (8-16 Hz) and 1.34x
+  (11.3-20 Hz) the truth, and `impose_dvv` injected 0.78x and 0.56x of
+  the requested change in the same bands.
+  New `interp_bandlimited` (Kaiser-windowed sinc, 16 taps, error < 0.5 %
+  up to 0.8 Nyquist). `impose_dvv`, `impose_dvv_branch`, `add_clock_drift`,
+  `daily_ccfs` and `branch_daily_ccfs` use it by default; `interp="linear"`
+  restores the former output. `stretching_cc`, `measure_stretching`,
+  `measure_stretching_trailing` and `measure_wts` take
+  `interp="auto"|"linear"|"bandlimited"`; `auto` switches to band-limited
+  when `band[1] / fs > 0.05` and is bit-identical to the former code below.
+  Both oracle bands now recover with |gain - 1| < 0.002. Golden manifest
+  regenerated as version 4; public-case RMS moved by at most 0.09 %.
+  Float32 lag axes are accepted (rounding up to about 1e-4 dt); under
+  `auto` an irregular axis falls back to linear with a warning. Complex
+  input keeps its imaginary part, on-grid queries stay exact next to a
+  NaN (also at the samples of a float32 or slightly irregular axis), the
+  window keeps the 16-tap kernel inside the trace, and a warning
+  is raised when `band[1] / fs` exceeds 0.4. `run_pipeline` reads an
+  optional `cfg["interp"]` and `measure_inversion` takes `interp`.
+  Every generated figure except `demo_5_window_band` and
+  `realdata_1_validation` is regenerated with its sidecars, because the
+  synthetic correlations now come from the band-limited `impose_dvv`.
+  (C1)
+
 - A missing day no longer becomes a finite dv/v. `peak_dvv` returns NaN
   dv/v and NaN peak CC for any CC row with a non-finite value; before, an
   all-NaN row picked column 0 and read as `eps_to_dvv(-eps_max)`

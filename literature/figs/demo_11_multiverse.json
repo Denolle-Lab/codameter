@@ -2,8 +2,10 @@
  "figure": "demo_11_multiverse",
  "generator": "codameter.deviations.multiverse + fig_multiverse_full",
  "codameter_version": "0.4.0",
- "git_commit": "606f52826e348f55cf41c5c8cc97d83f7477e814",
- "generated_utc": "2026-09-14T20:22:04+00:00",
+ "git_commit": "2a4a7bc175bfd5f81db94b547a6aa5b33b612187",
+ "git_dirty": false,
+ "generator_digest": "71a6804b03f4",
+ "generated_utc": "2026-12-04T23:57:32+00:00",
  "python": "3.12.13",
  "numpy": "2.4.3",
  "matplotlib": "3.10.9",
@@ -1011,22 +1013,23 @@
    -0.0015953601640949972
   ],
   "sobol_rms": {
-   "estimator": 0.18463613802418932,
-   "band": 0.023801370403100576,
-   "window": 0.2695482936114043,
-   "stack": 0.16715781784273717,
-   "reference": 0.0013864692528178886
+   "estimator": 0.18445166519099854,
+   "band": 0.02381154821547316,
+   "window": 0.2693840022330576,
+   "stack": 0.16709327207817404,
+   "reference": 0.0013859532978639296
   },
   "sobol_drop": {
-   "estimator": 0.06235364288721693,
-   "band": 0.02898266944784389,
-   "window": 0.055215473347404134,
-   "stack": 0.00045630955433450854,
-   "reference": 0.12776374206635088
+   "estimator": 0.06122332722101527,
+   "band": 0.03069160091704638,
+   "window": 0.05613026098851044,
+   "stack": 0.0005895962788846058,
+   "reference": 0.1327145109868779
   },
   "n_pipelines": 108,
   "n_valid": 96,
   "n_empty": 12,
+  "n_sparse": 0,
   "empty": [
    {
     "config": {

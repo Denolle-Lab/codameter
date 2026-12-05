@@ -2,8 +2,10 @@
  "figure": "demo_12_bayes",
  "generator": "codameter.uq_bayes._build_bayes + _fig_bayes",
  "codameter_version": "0.4.0",
- "git_commit": "c0f91f1f5d72ab3d7b4ed4be9294e7b023a372aa",
- "generated_utc": "2026-09-13T17:05:28+00:00",
+ "git_commit": "2a4a7bc175bfd5f81db94b547a6aa5b33b612187",
+ "git_dirty": false,
+ "generator_digest": "71a6804b03f4",
+ "generated_utc": "2026-12-04T23:59:19+00:00",
  "python": "3.12.13",
  "numpy": "2.4.3",
  "matplotlib": "3.10.9",
@@ -61,7 +63,7 @@
   },
   {
    "axes": "ax3",
-   "title": "(c) time-dependent error;  $N_{eff}$=29/229",
+   "title": "(c) time-dependent error;  $N_{eff}$=30/229",
    "xlabel": "time (years)",
    "ylabel": "$\\sigma$ (dv/v, %)",
    "lines": [
@@ -141,10 +143,10 @@
   "data/within_std"
  ],
  "bayes": {
-  "tau": 0.0003612992348785833,
-  "s": 12.098861625892763,
-  "corr_length_days": 5.702100823925634,
-  "n_eff": 28.950925940431706,
+  "tau": 0.0003498117728801866,
+  "s": 11.948446386342154,
+  "corr_length_days": 5.759274035639329,
+  "n_eff": 29.63796958127553,
   "n_epochs": 229,
   "labels": [
    "stretching (TS) 0.4-1Hz 8-28s stack10d fixed",
