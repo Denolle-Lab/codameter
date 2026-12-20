@@ -596,7 +596,10 @@ def measure_stretching_trailing(
     refs = (head - tail) / float(ref_days)
     reffs = refs if prefiltered else bandpass(refs, fs, *band)
 
-    sel = _window_mask(t, window, branch)
+    win = clip_coda_window(t, window)
+    sel = _window_mask(t, win, branch) if win is not None else None
+    if sel is None or int(sel.sum()) < MIN_WINDOW_SAMPLES:
+        return dvv, cc_peak  # window outside the record: nothing to measure
     tsel = t[sel]
     curf = (
         cur_mat[ref_days:] if prefiltered else bandpass(cur_mat[ref_days:], fs, *band)

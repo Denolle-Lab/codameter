@@ -19,6 +19,7 @@ from codameter.synthetic_demo import (
     make_coda,
     measure,
     measure_inversion,
+    measure_stretching_trailing,
 )
 
 ESTIMATORS = sorted(METHODS)
@@ -82,3 +83,19 @@ def test_inversion_reference_window_outside_record(small_record):
     big = np.repeat(ccfs, 6, axis=0)        # 36 days, enough for weekly blocks
     out = measure_inversion(big, t, band=BAND, fs=FS, window=(25.0, 40.0))
     assert np.all(np.isnan(out))
+
+
+@pytest.mark.parametrize("window", [(25.0, 40.0), (12.0, 8.0), (-9.0, -2.0)])
+def test_moving_reference_window_outside_record_gives_nan(window, small_record):
+    # The vectorized moving-reference fast path must clip like the others.
+    t, ccfs, _ = small_record
+    dvv, cc = measure_stretching_trailing(ccfs, t, band=BAND, fs=FS, window=window,
+                                          ref_days=3)
+    assert np.all(np.isnan(dvv)) and np.all(np.isnan(cc)), (window, dvv)
+
+
+def test_moving_reference_window_past_end_is_clipped(small_record):
+    t, ccfs, _ = small_record
+    dvv, _ = measure_stretching_trailing(ccfs, t, band=BAND, fs=FS,
+                                         window=(4.0, 30.0), ref_days=3)
+    assert np.all(np.isnan(dvv[:3])) and np.all(np.isfinite(dvv[3:]))
