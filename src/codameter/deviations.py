@@ -35,6 +35,7 @@ from itertools import product
 import numpy as np
 
 from .synthetic_demo import (
+    METHODS,
     YEAR_D,
     C,
     Synth,
@@ -44,6 +45,7 @@ from .synthetic_demo import (
     measure,
     measure_inversion,
     measure_stretching,
+    measure_stretching_trailing,
 )
 
 PCT = 100.0
@@ -86,58 +88,144 @@ ERUPT_DAY = int(2.0 * YEAR_D)
 # ---------------------------------------------------------------------------
 # Run one pipeline configuration on a shared set of daily CCFs.
 # ---------------------------------------------------------------------------
-def _moving_reference(name, ccfs, t, *, band, fs, window, ref_days=45, **kw):
+def _moving_reference(
+    name, ccfs, t, *, band, fs, window, ref_days=45, collect_cc=False, **kw
+):
     """Generic trailing-reference measurement for *any* estimator.
 
     A moving reference re-baselines each epoch against the previous
     ``ref_days`` — the deviation that erases slow trends (best_practices rule 7).
+
+    With ``collect_cc=True``, also returns the per-epoch correlation
+    coefficient for estimators that produce one (stretching); NaN otherwise.
+
+    Stretching dispatches to the vectorized
+    :func:`codameter.synthetic_demo.measure_stretching_trailing` fast path
+    (identical to float rounding, ~5x faster); the generic per-day loop below
+    serves every other estimator.
     """
+    if name == "stretching (TS)":
+        out, cc_out = measure_stretching_trailing(
+            ccfs, t, band=band, fs=fs, window=window, ref_days=ref_days, **kw
+        )
+        return (out, cc_out) if collect_cc else out
     ndays = ccfs.shape[0]
     out = np.full(ndays, np.nan)
+    cc_out = np.full(ndays, np.nan)
     for d in range(ref_days, ndays):
         ref = ccfs[d - ref_days : d].mean(axis=0)
-        val = measure(name, ccfs[d], ref, t, band=band, fs=fs, window=window, **kw)
-        out[d] = np.atleast_1d(val)[0]
-    return out
+        if collect_cc:
+            res = METHODS[name](ccfs[d], ref, t, band=band, fs=fs, window=window, **kw)
+            if isinstance(res, tuple):
+                out[d] = np.atleast_1d(res[0])[0]
+                cc_out[d] = np.atleast_1d(res[1])[0]
+            else:
+                out[d] = np.atleast_1d(res)[0]
+        else:
+            val = measure(name, ccfs[d], ref, t, band=band, fs=fs, window=window, **kw)
+            out[d] = np.atleast_1d(val)[0]
+    return (out, cc_out) if collect_cc else out
 
 
-def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05):
+# Estimators whose only use of the band is one linear band-pass of the input
+# waveforms, so a caller may apply that band-pass once and skip it here.
+_PREFILTER_OK = {"stretching (TS)", "WCC", "DTW", "MWCS"}
+
+
+def run_pipeline(ccfs, t, fs, cfg, *, eps_max=0.05, return_cc=False, prefiltered=False):
     """Recover dv/v(t) under one processing configuration ``cfg``.
+
+    **Sign convention (v0.4.0, physical dv/v)**: a velocity *increase* is
+    positive. All estimators return ``dv/v = -eps / (1 + eps)`` where
+    ``eps`` is the stretch factor that maps the reference onto the current
+    waveform (a coda that must be dilated to match means the medium slowed
+    down). Before v0.4.0 this function returned ``eps`` itself, labeled
+    dv/v — anticorrelated with the physical convention.
 
     Returns ``(dvv, valid)``: the per-day series and a boolean mask of epochs the
     pipeline actually produced (moving/inversion references have a warm-up gap;
     CC-gating drops low-coherence epochs).
+
+    With ``return_cc=True``, returns ``(dvv, valid, cc)`` where ``cc`` is the
+    per-epoch stretching correlation coefficient — the input to coherence-based
+    error models such as :func:`codameter.uq_measurement.weaver_stretching_error`.
+    ``cc`` is NaN wherever the configuration does not produce one (non-stretching
+    estimators, the inversion reference, and warm-up epochs).
+
+    CC-gating (``cfg["gate"]``) applies to the fixed reference only, as it
+    always has; the moving-reference CC is returned for error modelling but
+    does not change ``valid``.
+
+    With ``prefiltered=True``, ``ccfs`` is taken as already band-passed at
+    ``cfg["band"]`` and the estimator skips its internal band-pass. Callers
+    that evaluate several stack/reference variants at the *same* band can
+    band-pass the raw CCF matrix once and share it. This is exact (to float
+    rounding) because the band-pass is linear, so it commutes with the linear
+    stacking that builds trailing stacks and references — it is only valid at
+    an identical band and only for the estimators whose band usage is that one
+    linear filter (stretching, WCC, DTW, MWCS; the wavelet estimators apply no
+    such filter, so ``prefiltered`` raises for them).
     """
     name = cfg["estimator"]
     band, window, k, ref = cfg["band"], cfg["window"], cfg["stack"], cfg["reference"]
+    if prefiltered and name not in _PREFILTER_OK:
+        raise ValueError(
+            f"prefiltered=True is only valid for {sorted(_PREFILTER_OK)}, not {name!r}"
+        )
     stacked = _trailing_stack(ccfs, k)
     extra = {"eps_max": eps_max} if name in ("stretching (TS)", "WTS") else {}
+    if prefiltered:
+        extra["prefiltered"] = True
 
     cc = None
     if ref == "fixed":
         reference = ccfs[: int(0.6 * len(ccfs))].mean(axis=0)  # long stable stack
         if name == "stretching (TS)":
             dvv, cc = measure_stretching(
-                stacked, reference, t, band=band, fs=fs, window=window, eps_max=eps_max
+                stacked,
+                reference,
+                t,
+                band=band,
+                fs=fs,
+                window=window,
+                eps_max=eps_max,
+                prefiltered=prefiltered,
             )
         else:
             dvv = measure(
                 name, stacked, reference, t, band=band, fs=fs, window=window, **extra
             )
     elif ref == "moving":
-        dvv = _moving_reference(
-            name, stacked, t, band=band, fs=fs, window=window, **extra
-        )
+        if name == "stretching (TS)":
+            dvv, cc = _moving_reference(
+                name,
+                stacked,
+                t,
+                band=band,
+                fs=fs,
+                window=window,
+                collect_cc=True,
+                **extra,
+            )
+        else:
+            dvv = _moving_reference(
+                name, stacked, t, band=band, fs=fs, window=window, **extra
+            )
     elif ref == "inversion":  # Brenguier et al. (2014) joint inversion (stretching)
-        dvv = measure_inversion(ccfs, t, band=band, fs=fs, window=window)
+        dvv = measure_inversion(
+            ccfs, t, band=band, fs=fs, window=window, prefiltered=prefiltered
+        )
     else:
         raise ValueError(ref)
 
     dvv = np.asarray(dvv, float)
     valid = np.isfinite(dvv)
-    if cfg.get("gate") and cc is not None:
+    if cfg.get("gate") and ref == "fixed" and cc is not None:
         keep = cc > 0.6
         valid &= keep
+    if return_cc:
+        cc_arr = np.full(dvv.shape, np.nan) if cc is None else np.asarray(cc, float)
+        return dvv, valid, cc_arr
     return dvv, valid
 
 

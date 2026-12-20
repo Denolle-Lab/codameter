@@ -194,8 +194,18 @@ def make_coda(
 
 
 def impose_dvv(ref: np.ndarray, t: np.ndarray, dvv: float) -> np.ndarray:
-    """Apply a homogeneous velocity change by stretching the coda in lapse time."""
-    return np.interp(t / (1.0 + dvv), t, ref)
+    """Apply a homogeneous velocity change by stretching the coda in lapse time.
+
+    **Sign convention (physical dv/v)**: ``dvv`` is the fractional velocity
+    change. A velocity *increase* (``dvv > 0``) shortens travel times, so a
+    feature at reference lapse ``tau`` appears at ``tau / (1 + dvv)`` — the
+    coda compresses toward zero lag. Equivalently
+    ``dvv = -epsilon / (1 + epsilon)`` where ``epsilon`` is the stretch
+    factor that maps the reference onto the current waveform (see
+    :func:`eps_to_dvv`; ``-epsilon`` alone is only first-order accurate). (Before v0.4.0 this function used the epsilon
+    convention: positive argument meant coda dilation, i.e. a slowdown.)
+    """
+    return np.interp(t * (1.0 + dvv), t, ref)
 
 
 def impose_dvv_branch(
@@ -214,8 +224,8 @@ def impose_dvv_branch(
     """
     out = np.empty_like(ref)
     causal = t >= 0
-    out[causal] = np.interp(t[causal] / (1.0 + dvv_causal), t, ref)
-    out[~causal] = np.interp(t[~causal] / (1.0 + dvv_acausal), t, ref)
+    out[causal] = np.interp(t[causal] * (1.0 + dvv_causal), t, ref)
+    out[~causal] = np.interp(t[~causal] * (1.0 + dvv_acausal), t, ref)
     return out
 
 
@@ -414,6 +424,7 @@ def stretching_cc(
     branch: str = "both",
     eps_max: float = 0.06,
     n_eps: int = 161,
+    prefiltered: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """The full correlation-coefficient image ``CC(epsilon, time)``.
 
@@ -421,6 +432,11 @@ def stretching_cc(
     that aggregation workflows either reduce to a per-trace peak *before*
     averaging, or average *as images* before peak-picking (see
     :func:`peak_dvv` and the aggregation demo).
+
+    With ``prefiltered=True``, ``cur_mat`` and ``ref`` are taken as already
+    band-passed at ``band`` and the internal band-pass is skipped (valid
+    because band-passing is linear and commutes with the linear stacking that
+    builds references — see :func:`codameter.deviations.run_pipeline`).
     """
     cur_mat = np.atleast_2d(cur_mat)
     es = np.linspace(-eps_max, eps_max, n_eps)
@@ -429,25 +445,51 @@ def stretching_cc(
     if sel is None or int(sel.sum()) < MIN_WINDOW_SAMPLES:
         # Window outside the record: no correlation can be measured.
         return es, np.full((cur_mat.shape[0], es.size), np.nan)
-    reff = bandpass(ref, fs, *band)
+    reff = ref if prefiltered else bandpass(ref, fs, *band)
     trials = np.stack([np.interp(t / (1.0 + e), t, reff)[sel] for e in es])
     trials = trials / (np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12)
-    curf = bandpass(cur_mat, fs, *band)[:, sel]
+    curf = (cur_mat if prefiltered else bandpass(cur_mat, fs, *band))[:, sel]
     curf = curf / (np.linalg.norm(curf, axis=1, keepdims=True) + 1e-12)
     return es, curf @ trials.T  # [ndays, n_eps]
+
+
+def eps_to_dvv(eps):
+    """Exact stretch-to-velocity map: ``dv/v = -eps / (1 + eps)``.
+
+    The stretching trial maps the reference through ``t / (1 + eps)``; the
+    physical change maps arrivals through ``t / (1 + dv/v)`` on the *current*
+    waveform. Matching the two gives ``1 + dv/v = 1 / (1 + eps)``. The
+    first-order ``dv/v = -eps`` is accurate to ~eps^2 (fine below 1%%), but
+    at landslide-scale changes (several %%) the quadratic term matters.
+    """
+    eps = np.asarray(eps, dtype=float)
+    if np.any(eps <= -1.0):
+        raise ValueError(
+            "stretch factor eps <= -1 is unphysical (the trial lapse axis "
+            "collapses); got min eps = " + str(float(np.min(eps)))
+        )
+    return -eps / (1.0 + eps)
 
 
 def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Peak-pick a ``CC(epsilon, time)`` image → (dv/v per time, peak CC).
 
     Rows that are not fully finite (a window outside the record) give NaN.
+
+    Returns **physical dv/v** = ``-epsilon / (1 + epsilon)`` at the
+    correlation peak (the exact map, :func:`eps_to_dvv`): the
+    grid ``es`` holds stretch factors (the trial maps the reference through
+    ``t / (1 + epsilon)``), and a coda that had to be *dilated* to match
+    (``epsilon > 0``) means travel times lengthened, i.e. the velocity
+    *dropped*. (Before v0.4.0 this returned epsilon itself, labeled dv/v.)
     """
     cc = np.atleast_2d(cc)
     ok = np.all(np.isfinite(cc), axis=1)
     idx = np.argmax(np.where(ok[:, None], cc, 0.0), axis=1)
     de = es[1] - es[0]
-    dvv = np.array([es[i] + _parabolic(cc[d], i) * de for d, i in enumerate(idx)])
+    eps = np.array([es[i] + _parabolic(cc[d], i) * de for d, i in enumerate(idx)])
     peak = cc[np.arange(cc.shape[0]), idx]
+    dvv = eps_to_dvv(np.where(ok, eps, 0.0))
     return np.where(ok, dvv, np.nan), np.where(ok, peak, np.nan)
 
 
@@ -462,13 +504,15 @@ def measure_stretching(
     branch: str = "both",
     eps_max: float = 0.06,
     n_eps: int = 161,
+    prefiltered: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Stretching dv/v: grid-search the stretch maximizing windowed correlation.
 
     ``ref`` is a single reference vector (fixed-reference scheme). ``branch``
     selects the causal, acausal, or both coda branches — measuring the two
     branches separately is the standard clock-error diagnostic. Returns the
-    per-day dv/v and the peak correlation coefficient.
+    per-day dv/v and the peak correlation coefficient. ``prefiltered`` is
+    forwarded to :func:`stretching_cc`.
     """
     es, cc = stretching_cc(
         cur_mat,
@@ -480,6 +524,7 @@ def measure_stretching(
         branch=branch,
         eps_max=eps_max,
         n_eps=n_eps,
+        prefiltered=prefiltered,
     )
     return peak_dvv(es, cc)
 
@@ -511,6 +556,68 @@ def measure_stretching_moving(
     return out
 
 
+def measure_stretching_trailing(
+    cur_mat: np.ndarray,
+    t: np.ndarray,
+    *,
+    band: tuple[float, float],
+    fs: float,
+    window: tuple[float, float],
+    ref_days: int = 45,
+    branch: str = "both",
+    eps_max: float = 0.06,
+    n_eps: int = 161,
+    prefiltered: bool = False,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized stretching against a trailing reference (previous ``ref_days``).
+
+    Numerically equivalent (to float rounding, ~1e-15 in dv/v) to calling
+    :func:`measure_stretching` day by day against
+    ``cur_mat[d - ref_days : d].mean(axis=0)``, but ~5x faster: the stretched
+    sample positions ``t / (1 + eps)`` are data-independent, so the
+    linear-interpolation gather indices and weights are computed once per
+    epsilon and applied to every day's band-passed trailing reference at once.
+    The trailing references are built as a difference of cumulative sums and
+    the band-pass runs over the whole matrix in one FFT.
+
+    Returns ``(dvv, cc)`` over the full length of ``cur_mat``; the ``ref_days``
+    warm-up epochs are NaN.
+    """
+    cur_mat = np.atleast_2d(np.asarray(cur_mat, float))
+    ndays, nlag = cur_mat.shape
+    dvv = np.full(ndays, np.nan)
+    cc_peak = np.full(ndays, np.nan)
+    if ndays <= ref_days:
+        return dvv, cc_peak
+    # Trailing reference for day d is the mean of rows [d - ref_days, d).
+    csum = np.cumsum(cur_mat, axis=0, dtype=np.float64)
+    head = csum[ref_days - 1 : ndays - 1]
+    tail = np.concatenate([np.zeros((1, nlag)), csum[: ndays - ref_days - 1]], axis=0)
+    refs = (head - tail) / float(ref_days)
+    reffs = refs if prefiltered else bandpass(refs, fs, *band)
+
+    sel = _window_mask(t, window, branch)
+    tsel = t[sel]
+    curf = (
+        cur_mat[ref_days:] if prefiltered else bandpass(cur_mat[ref_days:], fs, *band)
+    )[:, sel]
+    curf = curf / (np.linalg.norm(curf, axis=1, keepdims=True) + 1e-12)
+
+    es = np.linspace(-eps_max, eps_max, n_eps)
+    cc_img = np.empty((ndays - ref_days, n_eps))
+    for ei, e in enumerate(es):
+        # Gather indices/weights of np.interp(t / (1 + e), t, .) on the window,
+        # clamped at the grid ends exactly as np.interp clamps.
+        q = tsel / (1.0 + e)
+        j = np.clip(np.searchsorted(t, q, side="right") - 1, 0, t.size - 2)
+        w = np.clip((q - t[j]) / (t[j + 1] - t[j]), 0.0, 1.0)
+        trials = reffs[:, j] * (1.0 - w) + reffs[:, j + 1] * w
+        trials = trials / (np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12)
+        cc_img[:, ei] = np.einsum("ij,ij->i", curf, trials)
+    dvv[ref_days:], cc_peak[ref_days:] = peak_dvv(es, cc_img)
+    return dvv, cc_peak
+
+
 def measure_mwcs(
     cur_mat: np.ndarray,
     ref: np.ndarray,
@@ -521,6 +628,7 @@ def measure_mwcs(
     window: tuple[float, float],
     subwin_s: float = 6.0,
     step_s: float = 3.0,
+    prefiltered: bool = False,
 ) -> np.ndarray:
     """MWCS dv/v: cross-spectral phase delay per sub-window, slope of dt vs lapse.
 
@@ -538,8 +646,8 @@ def measure_mwcs(
     if sub is None:
         return out  # too few sub-windows inside the record
     centers, idx_centers, half = sub
-    reff = bandpass(ref, fs, *band)
-    curf = bandpass(cur_mat, fs, *band)
+    reff = ref if prefiltered else bandpass(ref, fs, *band)
+    curf = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
     taper = np.hanning(2 * half)
     freqs = np.fft.rfftfreq(2 * half, 1.0 / fs)
     fsel = (freqs >= band[0]) & (freqs <= band[1])
@@ -565,7 +673,7 @@ def measure_mwcs(
         if len(lapses) < MIN_SUBWINDOWS:
             continue
         slope = np.polyfit(np.asarray(lapses), np.asarray(dts), 1)[0]
-        out[d] = -slope  # dt/t = -dv/v
+        out[d] = slope  # physical dv/v (see convention note)
     return out
 
 
@@ -579,6 +687,7 @@ def measure_wcc(
     window: tuple[float, float],
     subwin_s: float = 6.0,
     step_s: float = 3.0,
+    prefiltered: bool = False,
 ) -> np.ndarray:
     """WCC dv/v: time-domain windowed cross-correlation delay, slope of dt vs lapse.
 
@@ -594,8 +703,8 @@ def measure_wcc(
     if sub is None:
         return out  # too few sub-windows inside the record
     centers, idx, half = sub
-    reff = bandpass(ref, fs, *band)
-    curf = bandpass(cur_mat, fs, *band)
+    reff = ref if prefiltered else bandpass(ref, fs, *band)
+    curf = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
     taper = np.hanning(2 * half)
     max_shift = half
     for d in range(cur_mat.shape[0]):
@@ -615,7 +724,8 @@ def measure_wcc(
             lapses.append(centers[j])
         if len(lapses) < MIN_SUBWINDOWS:
             continue
-        out[d] = np.polyfit(np.asarray(lapses), np.asarray(dts), 1)[0]
+        # slope of delay vs lapse is the stretch eps; exact map to dv/v
+        out[d] = eps_to_dvv(np.polyfit(np.asarray(lapses), np.asarray(dts), 1)[0])
     return out
 
 
@@ -660,6 +770,7 @@ def measure_dtw(
     fs: float,
     window: tuple[float, float],
     max_lag_s: float = 0.8,
+    prefiltered: bool = False,
 ) -> np.ndarray:
     """DTW dv/v: warp the current trace onto the reference, slope of lag vs lapse.
 
@@ -672,13 +783,13 @@ def measure_dtw(
     sel = _causal_selection(t, clip_coda_window(t, window))  # causal branch only
     if sel is None:
         return out  # window outside the record
-    reff = bandpass(ref, fs, *band)
-    curf = bandpass(cur_mat, fs, *band)
+    reff = ref if prefiltered else bandpass(ref, fs, *band)
+    curf = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
     tt = t[sel]
     max_lag = int(round(max_lag_s * fs))
     for d in range(cur_mat.shape[0]):
         lag = _dtw_path(curf[d, sel], reff[sel], max_lag) / fs
-        out[d] = -np.polyfit(tt, lag, 1)[0]
+        out[d] = np.polyfit(tt, lag, 1)[0]  # physical dv/v
     return out
 
 
@@ -736,7 +847,8 @@ def measure_wxs(
     """WCS / WXS dv/v: wavelet cross-spectrum phase delay, power-weighted slope.
 
     The cross-wavelet spectrum ``W_cur · conj(W_ref)`` gives a phase
-    ``φ(f, τ)``; the delay ``δt = φ / (2π f)`` should equal ``−τ · dv/v``. A
+    ``φ(f, τ)``; the delay ``δt = φ / (2π f)`` grows as ``τ · ε`` for stretch
+    ``ε``, and the regression slope is converted to physical dv/v on return. A
     cross-power-weighted regression of ``δt`` on lapse ``τ`` over the
     time-frequency window yields dv/v (Mao et al. 2020; NoisePy ``wxs_dvv``).
 
@@ -762,7 +874,9 @@ def measure_wxs(
             phase = np.unwrap(phase, axis=0)  # then along frequency
         dt = (phase / (2 * np.pi * freqs[:, None]))[:, wsel].ravel()
         wgt = np.abs(Wxy)[:, wsel].ravel()
-        out[d] = -np.sum(wgt * Tg * dt) / (np.sum(wgt * Tg * Tg) + 1e-30)
+        out[d] = np.sum(wgt * Tg * dt) / (
+            np.sum(wgt * Tg * Tg) + 1e-30
+        )  # physical dv/v
     return out
 
 
@@ -810,7 +924,8 @@ def measure_wts(
             wgt = np.linalg.norm(Wcur[k, wsel])
             num += wgt * (es[i] + _parabolic(cc, i) * (es[1] - es[0]))
             den += wgt
-        out[d] = num / (den + 1e-30)
+        # pooled epsilon -> physical dv/v, exact map (see eps_to_dvv)
+        out[d] = eps_to_dvv(num / (den + 1e-30))
     return out
 
 
@@ -842,7 +957,7 @@ def measure_wtdtw(
     for d in range(cur_mat.shape[0]):
         rec = _morlet_cwt(cur_mat[d, reg], fs, freqs, 6.0).real.sum(axis=0)
         lag = _dtw_path(rec[wsel], Wref[wsel], max_lag) / fs
-        out[d] = -np.polyfit(twin, lag, 1)[0]
+        out[d] = np.polyfit(twin, lag, 1)[0]  # physical dv/v
     return out
 
 
@@ -971,6 +1086,7 @@ def measure_inversion(
     block_days: int = 7,
     max_lag_blocks: int = 10,
     smooth: float = 5.0,
+    prefiltered: bool = False,
 ) -> np.ndarray:
     """Brenguier et al. (2014)-style joint inversion for a continuous dv/v series.
 
@@ -1002,6 +1118,7 @@ def measure_inversion(
             window=window,
             eps_max=0.03,
             n_eps=81,
+            prefiltered=prefiltered,
         )
         for i in range(j + 1, min(m, j + max_lag_blocks + 1)):
             rows += [eq, eq]
@@ -1112,15 +1229,69 @@ def _yrs(days: np.ndarray) -> np.ndarray:
 def _trailing_stack(ccfs: np.ndarray, k: int) -> np.ndarray:
     if k <= 1:
         return ccfs
-    out = np.empty_like(ccfs)
-    for d in range(ccfs.shape[0]):
-        out[d] = ccfs[max(0, d - k + 1) : d + 1].mean(axis=0)
+    # Trailing mean of the last k days (shorter at the start), as a difference
+    # of float64 cumulative sums: O(ndays * nlag) instead of O(ndays * k * nlag).
+    ndays = ccfs.shape[0]
+    csum = np.cumsum(ccfs, axis=0, dtype=np.float64)
+    out = np.empty_like(csum)
+    out[:k] = csum[:k]
+    np.subtract(csum[k:], csum[:-k], out=out[k:])  # window sum over [d-k+1, d]
+    counts = np.minimum(np.arange(1, ndays + 1), k).astype(np.float64)
+    out /= counts[:, None]
     return out
 
 
 def _envelope(x: np.ndarray, fs: float, smooth_s: float = 2.0) -> np.ndarray:
     n = max(1, int(smooth_s * fs))
     return np.convolve(np.abs(x), np.ones(n) / n, mode="same")
+
+
+def coda_window_from_envelope(
+    t: np.ndarray,
+    ref: np.ndarray,
+    fs: float,
+    band: tuple[float, float],
+    *,
+    t_start: float = 3.0,
+    floor_factor: float = 1.8,
+    floor_window: tuple[float, float] = (40.0, 50.0),
+    persist_s: float = 3.0,
+    smooth_s: float = 1.5,
+) -> tuple[float, float]:
+    """Pick the coda window automatically: track the envelope, stop where it flattens.
+
+    Band-passes ``ref`` (ideally a long-term, low-noise reference stack, not a
+    single noisy daily CCF), smooths its envelope, and estimates a noise floor
+    from the late lapse-time window ``floor_window`` (assumed, for a maxlag long
+    enough, to already be dominated by noise regardless of band). The window end
+    is the first lapse time past ``t_start`` where the envelope stays within
+    ``floor_factor`` of that floor for at least ``persist_s`` seconds (a
+    sustained flattening, not a single noisy dip) -- the same practice as
+    tracking the coda envelope by eye and stopping where it visibly flattens,
+    made automatic and reproducible.
+
+    Frequency-dependent intrinsic attenuation means high-frequency coda energy
+    falls into the noise floor much sooner than low-frequency coda (see
+    :func:`make_freqdep_coda`), so this returns a *shorter* window at high
+    frequency and a *longer* one at low frequency without being told the band
+    in advance -- it discovers the covariation from the data.
+    """
+    bp = bandpass(ref, fs, *band)
+    env = _envelope(bp, fs, smooth_s=smooth_s)
+    pos = t >= 0
+    tp, envp = t[pos], env[pos]
+    fmask = (tp >= floor_window[0]) & (tp <= floor_window[1])
+    floor = np.median(envp[fmask]) if fmask.any() else envp[-1]
+    flat = envp <= floor_factor * floor
+    persist_n = max(1, int(persist_s * fs))
+    sustained = (
+        np.convolve(flat.astype(float), np.ones(persist_n), mode="valid")
+        >= persist_n - 0.5
+    )
+    tsus = tp[: len(sustained)]
+    candidates = np.where((tsus >= t_start) & sustained)[0]
+    t_end = float(tsus[candidates[0]]) if len(candidates) else float(tp[-1])
+    return t_start, t_end
 
 
 # One colour + line style per NoisePy estimator, grouped by family:
@@ -1194,6 +1365,8 @@ def network_dvv(
     return {
         "truth": truth,
         "es": es,
+        "pair_dvv": pair_dvv,  # [n_pairs, ndays] -- the individual pair curves
+        "pair_snr": pair_snr,
         "weighted_se": {"dvv": W, "sigma": W_se},
         "unweighted_se": {"dvv": U, "sigma": sd / np.sqrt(n_pairs)},
         "unweighted_sd": {"dvv": U, "sigma": sd},
