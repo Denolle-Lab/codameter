@@ -84,6 +84,155 @@ SCENARIO = {
 
 _ESTIMATORS = {"stretching (TS)", "MWCS", "WCS", "DTW", "WCC", "WTS", "WTDTW"}
 _CORE_KEYS = ("estimator", "band", "window")  # the agent must choose these
+_REFERENCES = ("fixed", "moving", "inversion")
+
+
+# ---------------------------------------------------------------------------
+# Record geometry and config validation
+# ---------------------------------------------------------------------------
+def data_geometry(data: dict, use_case: str | None = None) -> dict:
+    """Describe the recording geometry of an observed dataset in plain numbers.
+
+    ``data`` is an observed-style dict (``ccfs``, ``t``, ``days``, ``fs`` and,
+    for multi-station cases, ``channels``). Returns:
+
+    - ``fs`` -- sampling rate of the correlation functions, Hz.
+    - ``nyquist_hz`` -- half the sampling rate; no measurement band can reach it.
+    - ``lag_min_s`` / ``lag_max_s`` -- shortest and longest lag time covered, s
+      (negative lags are the acausal side).
+    - ``n_days`` -- number of daily correlation functions.
+    - ``n_channels`` -- number of independent channels (1 for a single pair).
+    - ``gen_band_hz`` -- only when ``use_case`` is given: the frequency band the
+      synthetic noise sources were generated in, ``[fmin, fmax]`` Hz.
+    """
+    t = np.asarray(data["t"], float)
+    fs = float(data["fs"])
+    ch = data.get("channels")
+    geom = {
+        "fs": fs,
+        "nyquist_hz": fs / 2.0,
+        "lag_min_s": float(t.min()),
+        "lag_max_s": float(t.max()),
+        "n_days": int(np.asarray(data["days"]).size),
+        "n_channels": int(np.shape(ch)[0]) if ch is not None and np.ndim(ch) == 3 else 1,
+    }
+    if use_case is not None:
+        geom["gen_band_hz"] = [float(x) for x in uc.synth_params(use_case)["gen_band"]]
+    return geom
+
+
+def _case_geometry(case: dict) -> dict:
+    """:func:`data_geometry` for a case recipe, computed without synthesizing it.
+
+    The lag axis follows from the use case's synthesis parameters (as in
+    :func:`codameter.synthetic_demo.make_coda`) and the day count from the
+    recipe's record length, so prompts stay cheap and need no ground truth.
+    """
+    sp = uc.synth_params(case["use_case"])
+    fs = float(sp["fs"])
+    nlag = int(round(sp["maxlag_s"] * fs))
+    return {
+        "fs": fs,
+        "nyquist_hz": fs / 2.0,
+        "lag_min_s": -nlag / fs,
+        "lag_max_s": nlag / fs,
+        "n_days": int(golden._days(case["years"]).size),
+        "n_channels": int(case.get("channels", 1)),
+        "gen_band_hz": [float(x) for x in sp["gen_band"]],
+    }
+
+
+def _num(v) -> float | None:
+    """A finite real number from ``v``, or None (bools and junk rejected)."""
+    if isinstance(v, (bool, np.bool_)):
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return x if np.isfinite(x) else None
+
+
+def _check_pair(v) -> tuple[float, float] | None:
+    """Two finite numbers from a list/tuple, or None. Never raises."""
+    if isinstance(v, (str, bytes, dict)) or not hasattr(v, "__len__"):
+        return None
+    try:
+        if len(v) != 2:
+            return None
+        a, b = _num(v[0]), _num(v[1])
+    except Exception:
+        return None
+    return None if a is None or b is None else (a, b)
+
+
+def validate_config(cfg: dict, geometry: dict) -> list[str]:
+    """List what is wrong with a processing config, in plain words.
+
+    ``cfg`` is the agent's answer (keys ``estimator``, ``band``, ``window``,
+    ``stack``, ``reference``, ``gate``); ``geometry`` comes from
+    :func:`data_geometry`. The three scientific choices (estimator, band,
+    window) are required; the other keys are checked only when present, since a
+    missing one falls back to the use-case default. An empty list means the
+    config can be run. Never raises, whatever ``cfg`` holds.
+    """
+    if not isinstance(cfg, dict):
+        return ["the answer is not a JSON object of processing choices"]
+    problems = [f"missing required choice '{k}'" for k in _CORE_KEYS if k not in cfg]
+    geometry = geometry if isinstance(geometry, dict) else {}
+    nyq = _num(geometry.get("nyquist_hz"))
+    lag_max = _num(geometry.get("lag_max_s"))
+
+    if "estimator" in cfg:
+        est = cfg["estimator"]
+        if not (isinstance(est, str) and est in _ESTIMATORS):
+            problems.append(f"unknown estimator {est!r}; choose one of "
+                            f"{sorted(_ESTIMATORS)}")
+
+    if "band" in cfg:
+        band = _check_pair(cfg["band"])
+        if band is None:
+            problems.append("band must be two numbers [fmin_hz, fmax_hz]")
+        else:
+            fmin, fmax = band
+            if fmin <= 0:
+                problems.append(f"band low corner {fmin:g} Hz must be above 0 Hz")
+            if fmax <= fmin:
+                problems.append(f"band must increase: [{fmin:g}, {fmax:g}] Hz")
+            if nyq is not None and fmax >= nyq:
+                problems.append(f"band high corner {fmax:g} Hz must be below the "
+                                f"Nyquist frequency {nyq:g} Hz")
+
+    if "window" in cfg:
+        win = _check_pair(cfg["window"])
+        if win is None:
+            problems.append("window must be two numbers [start_s, end_s]")
+        else:
+            w0, w1 = win
+            if w1 <= w0:
+                problems.append(f"window must increase: [{w0:g}, {w1:g}] s")
+            if w0 < 0:
+                problems.append(f"window start {w0:g} s must not be negative "
+                                "(lapse time is counted from zero lag)")
+            if lag_max is not None and w0 >= lag_max:
+                problems.append(f"window starts after the end of the correlation "
+                                f"functions ({w0:g} s >= longest lag {lag_max:g} s)")
+
+    if "stack" in cfg:
+        k = _num(cfg["stack"])
+        if k is None or k < 1 or k != int(k):
+            problems.append(f"stack must be a positive whole number of days; "
+                            f"got {cfg['stack']!r}")
+
+    if "reference" in cfg:
+        ref = cfg["reference"]
+        if not (isinstance(ref, str) and ref in _REFERENCES):
+            problems.append(f"reference must be one of {list(_REFERENCES)}; "
+                            f"got {ref!r}")
+
+    if "gate" in cfg and not isinstance(cfg["gate"], (bool, np.bool_)):
+        problems.append(f"gate must be true or false; got {cfg['gate']!r}")
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -97,11 +246,28 @@ def _scenario_text(case: dict) -> str:
     return base
 
 
-def _param_prompt(case: dict) -> str:
+def _geometry_text(geometry: dict) -> str:
+    """The record geometry as one plain-language paragraph for a prompt."""
+    n_ch = int(geometry.get("n_channels", 1))
+    chans = (f" for each of {n_ch} independent station channels" if n_ch > 1 else "")
+    return (
+        f"About the data: {geometry['n_days']} daily cross-correlation "
+        f"functions{chans}, sampled at {geometry['fs']:g} Hz (Nyquist frequency "
+        f"{geometry['nyquist_hz']:g} Hz), covering lag times from "
+        f"{geometry['lag_min_s']:g} s to {geometry['lag_max_s']:g} s. The "
+        "measurement band must lie below the Nyquist frequency, and the coda "
+        "window is a lapse-time interval between 0 s and "
+        f"{geometry['lag_max_s']:g} s."
+    )
+
+
+def _param_prompt(case: dict, geometry: dict | None = None) -> str:
+    geometry = geometry if geometry is not None else _case_geometry(case)
     return (
         "You are configuring an ambient-noise dv/v (relative seismic velocity "
         "change) monitoring pipeline for the following setting.\n\n"
         f"{_scenario_text(case)}\n\n"
+        f"{_geometry_text(geometry)}\n\n"
         "Choose the processing parameters. Return ONLY a JSON object with keys:\n"
         '  "estimator": one of ["stretching (TS)", "MWCS", "WCS", "DTW", "WCC", '
         '"WTS", "WTDTW"]\n'
@@ -114,17 +280,41 @@ def _param_prompt(case: dict) -> str:
     )
 
 
-def _series_prompt(case: dict) -> str:
-    return (
+def _series_prompt(case: dict, data_file: str | None = None) -> str:
+    n_days = _case_geometry(case)["n_days"]
+    head = (
         "You are measuring an ambient-noise dv/v (relative seismic velocity "
         "change) time series for the following setting.\n\n"
         f"{_scenario_text(case)}\n\n"
-        "The daily cross-correlation functions for this case are available in "
-        f'codameter as golden.observed("{case["id"]}") -> {{"ccfs", "t", "days", '
-        '"fs", ...}}. (That is the observables-only view; it does not contain the '
-        "answer.) Choose an appropriate pipeline, recover the dv/v(t) series, "
-        f'and return ONLY a JSON array of {golden.observed(case["id"])["days"].size} '
-        "floats: the fractional dv/v for each day in order. No prose."
+    )
+    if data_file is None:
+        return head + (
+            "The daily cross-correlation functions for this case are available in "
+            f'codameter as golden.observed("{case["id"]}") -> {{"ccfs", "t", "days", '
+            '"fs", ...}}. (That is the observables-only view; it does not contain the '
+            "answer.) Choose an appropriate pipeline, recover the dv/v(t) series, "
+            f"and return ONLY a JSON array of {n_days} "
+            "floats: the fractional dv/v for each day in order. No prose."
+        )
+    multi = int(case.get("channels", 1)) > 1
+    arrays = ('"ccfs" (daily cross-correlation functions, shape [days x lag '
+              'samples]), "t" (lag time of each sample, in seconds), "days" (day '
+              'index of each row) and "fs" (sampling rate, Hz)')
+    if multi:
+        arrays += (', plus "channels" (the same correlations for each independent '
+                   'station channel, shape [channels x days x lag samples]; '
+                   '"ccfs" is their average)')
+    return head + (
+        f"The observations are in the file {data_file}: a NumPy .npz archive "
+        f"(load it with numpy.load) holding the arrays {arrays}. It contains the "
+        "observations only, not the answer. Python, numpy and codameter are "
+        "available.\n\n"
+        "Choose an appropriate pipeline and recover the dv/v(t) series: "
+        f"{n_days} values, the fractional dv/v for each day in order (0.001 "
+        "means a 0.1 % velocity increase). Mark a day you cannot measure as null "
+        "(or NaN), but at least 90 % of the days must have a value. Save the "
+        "answer as the caller instructs: either a JSON array of the numbers, or a "
+        ".npy file holding a one-dimensional float array."
     )
 
 
@@ -202,26 +392,39 @@ def build_rows(task: str, *, split: str | None = None,
 # ---------------------------------------------------------------------------
 # Parsing agent output
 # ---------------------------------------------------------------------------
+def _json_blocks(text: str, opener: str, closer: str):
+    """Yield each top-level balanced ``opener..closer`` block parsed as JSON/literal.
+
+    Blocks that do not parse are skipped (yielded as None).
+    """
+    start = text.find(opener)
+    while start >= 0:
+        depth = 0
+        end = -1
+        for i in range(start, len(text)):
+            if text[i] == opener:
+                depth += 1
+            elif text[i] == closer:
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end < 0:
+            return
+        blob, obj = text[start:end + 1], None
+        for loader in (json.loads, ast.literal_eval):
+            try:
+                obj = loader(blob)
+                break
+            except Exception:
+                continue
+        yield obj
+        start = text.find(opener, end + 1)
+
+
 def _first_json(text: str, opener: str, closer: str):
     """Parse the first balanced ``opener..closer`` block in text as JSON/literal."""
-    start = text.find(opener)
-    if start < 0:
-        return None
-    depth = 0
-    for i in range(start, len(text)):
-        if text[i] == opener:
-            depth += 1
-        elif text[i] == closer:
-            depth -= 1
-            if depth == 0:
-                blob = text[start:i + 1]
-                for loader in (json.loads, ast.literal_eval):
-                    try:
-                        return loader(blob)
-                    except Exception:
-                        continue
-                return None
-    return None
+    return next(_json_blocks(text, opener, closer), None)
 
 
 def parse_config(text: str) -> dict | None:
@@ -231,30 +434,43 @@ def parse_config(text: str) -> dict | None:
 
 
 def _as_pair(v):
-    if isinstance(v, (list, tuple)) and len(v) == 2:
-        return (float(v[0]), float(v[1]))
+    """``(a, b)`` floats from a 2-list or a "a, b" string, else None. Never raises."""
     if isinstance(v, str):
         m = re.findall(r"[-+]?\d*\.?\d+", v)
         if len(m) >= 2:
             return (float(m[0]), float(m[1]))
-    return None
+        return None
+    return _check_pair(v)
+
+
+def _as_series(arr) -> np.ndarray | None:
+    """A 1-D float array from a parsed list (``None`` entries become NaN)."""
+    if not isinstance(arr, (list, tuple, np.ndarray)):
+        return None
+    try:
+        out = np.asarray([np.nan if x is None else x for x in np.ravel(arr)]
+                         if isinstance(arr, (list, tuple)) else arr, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    return out.ravel() if out.ndim == 1 else None
 
 
 def parse_series(text: str, n: int | None = None) -> np.ndarray | None:
-    """Extract a numeric dv/v series (JSON array) from agent text."""
-    arr = _first_json(text, "[", "]")
-    if arr is None:
-        nums = re.findall(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", text)
-        arr = [float(x) for x in nums] if nums else None
-    if arr is None:
+    """Extract a numeric dv/v series (a JSON array) from agent text.
+
+    Only a bracketed array counts; numbers scattered through prose are never
+    collected into a series. ``null`` / ``NaN`` entries become NaN. Returns the
+    first numeric array; with ``n`` given, the first one of exactly ``n``
+    values, so a short array quoted earlier (such as a band) is skipped. None if
+    there is no such array.
+    """
+    if not isinstance(text, str):
         return None
-    try:
-        out = np.asarray(arr, dtype=float).ravel()
-    except Exception:
-        return None
-    if n is not None and out.size != n:
-        return None
-    return out
+    for obj in _json_blocks(text, "[", "]"):
+        out = _as_series(obj)
+        if out is not None and (n is None or out.size == n):
+            return out
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -270,41 +486,139 @@ def _score_from_rms(rms: float, good: float, bad: float) -> float:
     return float((bad - rms) / (bad - good))
 
 
-def score_param_recommendation(output_text: str, gold: dict) -> float:
-    """Run the agent's config on the hidden synthetic; score by recovery RMS."""
-    parsed = parse_config(output_text)
-    if not parsed:
-        return 0.0
-    # The three scientific choices must be present; the rest fall back to the
+def _parse_answer_config(answer) -> dict | None:
+    if isinstance(answer, dict):
+        return answer
+    if isinstance(answer, str):
+        return parse_config(answer)
+    return None
+
+
+def score_config_on_data(answer: str | dict, data: dict, truth: np.ndarray,
+                         thresholds: dict, use_case: str) -> dict:
+    """Run a processing config on observed data and grade it against the truth.
+
+    ``answer`` is the agent's config, as text containing a JSON object or as a
+    dict. ``data`` is an observed-style dict (``ccfs``, ``t``, ``days``, ``fs``
+    and optionally ``channels``), ``truth`` the known dv/v for each day,
+    ``thresholds`` holds ``rms_ceiling`` (error at or below which the score is
+    1) and ``rms_bad`` (error at or above which it is 0), and ``use_case`` picks
+    the defaults for any optional key the answer leaves out (``stack``,
+    ``reference``, ``gate``) and the stretching search range.
+
+    Returns ``{score, reason, rms, config, problems}``. ``score`` is in [0, 1].
+    ``reason`` is None when the config ran and was graded; otherwise one of
+    ``"unparseable"`` (no JSON object found), ``"invalid_config"`` (see
+    ``problems``, from :func:`validate_config`), ``"no_valid_days"`` (the
+    pipeline ran but measured fewer than 10 usable days, e.g. a window that is
+    too short) or ``"pipeline_error: <ExcType>: <message>"`` (a codameter bug;
+    worth reporting). ``config`` is the full config that was run.
+    """
+    res: dict = {"score": 0.0, "reason": None, "rms": None, "config": None,
+                 "problems": []}
+    parsed = _parse_answer_config(answer)
+    if parsed is None:
+        res["reason"] = "unparseable"
+        return res
+    problems = validate_config(parsed, data_geometry(data))
+    if problems:
+        res["reason"], res["problems"] = "invalid_config", problems
+        return res
+    # The three scientific choices are present; the rest fall back to the
     # use-case default so a partial-but-sound answer still runs.
-    if not all(k in parsed for k in _CORE_KEYS):
-        return 0.0
-    cfg = dict(uc.recommend(gold["use_case"]))
+    cfg = dict(uc.recommend(use_case))
     for k in uc.CONFIG_KEYS:
         if k in parsed:
             cfg[k] = parsed[k]
-    band, window = _as_pair(cfg.get("band")), _as_pair(cfg.get("window"))
-    if band is None or window is None or cfg.get("estimator") not in _ESTIMATORS:
-        return 0.0
-    cfg["band"], cfg["window"] = band, window
-    d = golden.generate(gold["case_id"])
+    cfg["band"], cfg["window"] = _as_pair(cfg["band"]), _as_pair(cfg["window"])
+    cfg["stack"] = int(cfg["stack"])
+    cfg["gate"] = bool(cfg["gate"])
+    res["config"] = golden._jsonable(cfg)
     try:
-        dvv, valid = golden.recover(d, cfg, uc.eps_max(gold["use_case"]))
-    except Exception:
-        return 0.0
-    rms = golden._rms(dvv, d["truth"], d["days"], valid)
-    return _score_from_rms(rms, gold["rms_ceiling"], gold["rms_bad"])
+        dvv, valid = golden.recover(data, cfg, uc.eps_max(use_case))
+    except Exception as exc:  # surfaced, not hidden: this is a codameter bug
+        res["reason"] = f"pipeline_error: {type(exc).__name__}: {exc}"
+        return res
+    rms = golden._rms(np.asarray(dvv, float), np.asarray(truth, float),
+                      np.asarray(data["days"]), np.asarray(valid, bool))
+    if not np.isfinite(rms):
+        res["reason"] = "no_valid_days"
+        return res
+    res["rms"] = float(rms)
+    res["score"] = _score_from_rms(rms, thresholds["rms_ceiling"],
+                                   thresholds["rms_bad"])
+    return res
+
+
+def score_series_on_data(answer: str | np.ndarray | list, truth: np.ndarray,
+                         days: np.ndarray, thresholds: dict, *,
+                         min_coverage: float = 0.9) -> dict:
+    """Grade a returned dv/v(t) series against the known truth.
+
+    ``answer`` is the agent's series: text holding a JSON array, a list, or a
+    NumPy array (for example loaded from the agent's ``.npy`` file). Days the
+    agent could not measure may be NaN (``null`` in JSON), but at least
+    ``min_coverage`` of the days must have a finite value, otherwise the score
+    is 0: a series that only reports its ten best days is not a measurement of
+    the whole record. ``thresholds`` holds ``rms_ceiling`` and ``rms_bad`` as in
+    :func:`score_config_on_data`.
+
+    Returns ``{score, reason, rms, coverage}``. ``reason`` is None when graded,
+    else ``"unparseable"``, ``"wrong_length"``, ``"low_coverage"`` or
+    ``"no_valid_days"``. ``coverage`` is the fraction of days with a value.
+    """
+    res: dict = {"score": 0.0, "reason": None, "rms": None, "coverage": None}
+    truth = np.asarray(truth, float)
+    series = (parse_series(answer, n=truth.size) if isinstance(answer, str)
+              else _as_series(answer))
+    if series is None and isinstance(answer, str):
+        series = parse_series(answer)  # an array, but of the wrong length
+    if series is None:
+        res["reason"] = "unparseable"
+        return res
+    if series.size != truth.size:
+        res["reason"] = "wrong_length"
+        return res
+    finite = np.isfinite(series)
+    res["coverage"] = float(finite.mean()) if series.size else 0.0
+    if res["coverage"] < min_coverage:
+        res["reason"] = "low_coverage"
+        return res
+    rms = golden._rms(series, truth, np.asarray(days), finite)
+    if not np.isfinite(rms):
+        res["reason"] = "no_valid_days"
+        return res
+    res["rms"] = float(rms)
+    res["score"] = _score_from_rms(rms, thresholds["rms_ceiling"],
+                                   thresholds["rms_bad"])
+    return res
+
+
+def score_param_recommendation_detail(output_text: str, gold: dict) -> dict:
+    """:func:`score_param_recommendation` with the reason and RMS (a dict)."""
+    parsed = _parse_answer_config(output_text)
+    if parsed is None:  # no need to synthesize the case
+        return {"score": 0.0, "reason": "unparseable", "rms": None,
+                "config": None, "problems": []}
+    d = golden.generate(gold["case_id"])
+    data = {k: v for k, v in d.items() if k not in golden.TRUTH_KEYS}
+    return score_config_on_data(parsed, data, d["truth"], gold, gold["use_case"])
+
+
+def score_param_recommendation(output_text: str, gold: dict) -> float:
+    """Run the agent's config on the hidden synthetic; score by recovery RMS."""
+    return float(score_param_recommendation_detail(output_text, gold)["score"])
+
+
+def score_dvv_series_detail(output_text: str, gold: dict) -> dict:
+    """:func:`score_dvv_series` with the reason, RMS and coverage (a dict)."""
+    d = golden.generate(gold["case_id"])
+    return score_series_on_data(output_text, d["truth"], d["days"], gold)
 
 
 def score_dvv_series(output_text: str, gold: dict) -> float:
     """Regress the agent's returned dv/v(t) against the known truth."""
-    d = golden.generate(gold["case_id"])
-    series = parse_series(output_text, n=int(gold["n_days"]))
-    if series is None:
-        return 0.0
-    valid = np.isfinite(series)
-    rms = golden._rms(series, d["truth"], d["days"], valid)
-    return _score_from_rms(rms, gold["rms_ceiling"], gold["rms_bad"])
+    return float(score_dvv_series_detail(output_text, gold)["score"])
 
 
 def make_scorer_from_spec(spec: dict) -> Callable[[str, Any], float]:

@@ -35,8 +35,23 @@ golden.observed(case_id)   # {ccfs, t, days, fs, use_case, grade[, channels]}
                            # TRUTH_KEYS are stripped
 ```
 
-The FrugalMind `dvv_series` prompt points at `observed()`. If you mount codameter
-into an eval sandbox, hand it a truth-free artifact, **never** the golden dir.
+For a hidden case, `observed()` itself needs `cases.json`, and the recipes in it
+hold the secret truth parameters. So do not call it inside the agent sandbox.
+Write the observations to a truth-free file in the orchestrator, hand only that
+file to the sandbox, and point the prompt at it:
+
+```python
+obs = golden.observed(case_id)              # orchestrator side
+golden.save_observed(obs, "obs.npz")        # refuses data that carries truth
+prompt = frugalmind._series_prompt(case, data_file="obs.npz")
+# sandbox side: golden.load_observed("obs.npz") or numpy.load("obs.npz")
+```
+
+Score the agent's answer in the orchestrator with
+`frugalmind.score_series_on_data(answer, truth, days, thresholds)` or
+`score_config_on_data(...)`; both return a reason with every zero. Without a
+`data_file` the prompt still points at `observed()`, which is fine only for the
+public sample. Never mount the golden dir.
 
 ## 2. Give the hidden cases secret truth parameters
 

@@ -325,6 +325,75 @@ def _window_mask(
     return (np.abs(t) >= w0) & (np.abs(t) <= w1)
 
 
+# Fewest lapse sub-windows (MWCS, WCC) needed to fit a delay-vs-lapse slope, and
+# fewest lag samples a coda window must hold before any estimator measures in it.
+MIN_SUBWINDOWS = 3
+MIN_WINDOW_SAMPLES = 3
+
+
+def clip_coda_window(
+    t: np.ndarray, window: tuple[float, float]
+) -> tuple[float, float] | None:
+    """Clip a coda window to the lag range the correlation functions cover.
+
+    The window is a lapse-time interval ``(start, end)`` in seconds, measured
+    from zero lag. The start cannot be negative and the end cannot exceed the
+    longest lag present, ``max|t|``. Returns the clipped ``(start, end)``, or
+    ``None`` when nothing of the window lies inside the record (or the window is
+    not two finite numbers). Every estimator calls this, so a window that runs
+    past the end of the correlation functions is measured on the part that
+    exists, and a window entirely outside them yields NaN, never a crash or a
+    silent zero.
+    """
+    try:
+        w0, w1 = float(window[0]), float(window[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    t = np.asarray(t)
+    if t.size == 0 or not (np.isfinite(w0) and np.isfinite(w1)):
+        return None
+    w0 = max(w0, 0.0)
+    w1 = min(w1, float(np.max(np.abs(t))))
+    if w1 <= w0:
+        return None
+    return (w0, w1)
+
+
+def _causal_selection(t: np.ndarray, window: tuple[float, float] | None) -> np.ndarray | None:
+    """Boolean mask of causal lags inside a clipped window, or None if too short."""
+    if window is None:
+        return None
+    sel = (t >= window[0]) & (t <= window[1])
+    return sel if int(sel.sum()) >= MIN_WINDOW_SAMPLES else None
+
+
+def _subwindows(
+    t: np.ndarray,
+    window: tuple[float, float] | None,
+    subwin_s: float,
+    step_s: float,
+    fs: float,
+) -> tuple[np.ndarray, list[int], int] | None:
+    """Lapse sub-window centers for MWCS / WCC, restricted to the record.
+
+    Centers step through the clipped window; a center whose sub-window would run
+    past either end of the lag axis is dropped. Returns ``(centers, indices,
+    half)`` with ``half`` the sub-window half-width in samples, or ``None`` when
+    fewer than :data:`MIN_SUBWINDOWS` remain.
+    """
+    if window is None:
+        return None
+    half = int(round(subwin_s / 2 * fs))
+    if half < 1:
+        return None
+    centers = np.arange(window[0] + subwin_s / 2, window[1] - subwin_s / 2, step_s)
+    idx = [int(np.argmin(np.abs(t - tc))) for tc in centers]
+    keep = [j for j, i0 in enumerate(idx) if i0 - half >= 0 and i0 + half <= t.size]
+    if len(keep) < MIN_SUBWINDOWS:
+        return None
+    return centers[keep], [idx[j] for j in keep], half
+
+
 def _parabolic(y: np.ndarray, i: int) -> float:
     """Sub-sample peak offset (in index units) from a 3-point parabola fit."""
     if i <= 0 or i >= len(y) - 1:
@@ -354,9 +423,13 @@ def stretching_cc(
     :func:`peak_dvv` and the aggregation demo).
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reff = bandpass(ref, fs, *band)
     es = np.linspace(-eps_max, eps_max, n_eps)
-    sel = _window_mask(t, window, branch)
+    win = clip_coda_window(t, window)
+    sel = _window_mask(t, win, branch) if win is not None else None
+    if sel is None or int(sel.sum()) < MIN_WINDOW_SAMPLES:
+        # Window outside the record: no correlation can be measured.
+        return es, np.full((cur_mat.shape[0], es.size), np.nan)
+    reff = bandpass(ref, fs, *band)
     trials = np.stack([np.interp(t / (1.0 + e), t, reff)[sel] for e in es])
     trials = trials / (np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12)
     curf = bandpass(cur_mat, fs, *band)[:, sel]
@@ -365,12 +438,17 @@ def stretching_cc(
 
 
 def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Peak-pick a ``CC(epsilon, time)`` image → (dv/v per time, peak CC)."""
+    """Peak-pick a ``CC(epsilon, time)`` image → (dv/v per time, peak CC).
+
+    Rows that are not fully finite (a window outside the record) give NaN.
+    """
     cc = np.atleast_2d(cc)
-    idx = np.argmax(cc, axis=1)
+    ok = np.all(np.isfinite(cc), axis=1)
+    idx = np.argmax(np.where(ok[:, None], cc, 0.0), axis=1)
     de = es[1] - es[0]
     dvv = np.array([es[i] + _parabolic(cc[d], i) * de for d, i in enumerate(idx)])
-    return dvv, cc[np.arange(cc.shape[0]), idx]
+    peak = cc[np.arange(cc.shape[0]), idx]
+    return np.where(ok, dvv, np.nan), np.where(ok, peak, np.nan)
 
 
 def measure_stretching(
@@ -455,15 +533,16 @@ def measure_mwcs(
     dv/v (e.g. pre-failure landslides) where stretching stays robust.
     """
     cur_mat = np.atleast_2d(cur_mat)
+    out = np.full(cur_mat.shape[0], np.nan)
+    sub = _subwindows(t, clip_coda_window(t, window), subwin_s, step_s, fs)
+    if sub is None:
+        return out  # too few sub-windows inside the record
+    centers, idx_centers, half = sub
     reff = bandpass(ref, fs, *band)
     curf = bandpass(cur_mat, fs, *band)
-    centers = np.arange(window[0] + subwin_s / 2, window[1] - subwin_s / 2, step_s)
-    half = int(round(subwin_s / 2 * fs))
     taper = np.hanning(2 * half)
     freqs = np.fft.rfftfreq(2 * half, 1.0 / fs)
     fsel = (freqs >= band[0]) & (freqs <= band[1])
-    out = np.full(cur_mat.shape[0], np.nan)
-    idx_centers = [int(np.argmin(np.abs(t - tc))) for tc in centers]
     B = []
     fc = []
     for i0 in idx_centers:
@@ -483,7 +562,7 @@ def measure_mwcs(
             dt = np.angle(X) / (2 * np.pi * fc[j])  # wraps at +/- 1/(2 fc)
             lapses.append(centers[j])
             dts.append(dt)
-        if len(lapses) < 3:
+        if len(lapses) < MIN_SUBWINDOWS:
             continue
         slope = np.polyfit(np.asarray(lapses), np.asarray(dts), 1)[0]
         out[d] = -slope  # dt/t = -dv/v
@@ -510,21 +589,23 @@ def measure_wcc(
     the seven estimators in NoisePy's ``monitoring_methods`` (``wcc_dvv``).
     """
     cur_mat = np.atleast_2d(cur_mat)
+    out = np.full(cur_mat.shape[0], np.nan)
+    sub = _subwindows(t, clip_coda_window(t, window), subwin_s, step_s, fs)
+    if sub is None:
+        return out  # too few sub-windows inside the record
+    centers, idx, half = sub
     reff = bandpass(ref, fs, *band)
     curf = bandpass(cur_mat, fs, *band)
-    centers = np.arange(window[0] + subwin_s / 2, window[1] - subwin_s / 2, step_s)
-    half = int(round(subwin_s / 2 * fs))
     taper = np.hanning(2 * half)
     max_shift = half
-    idx = [int(np.argmin(np.abs(t - tc))) for tc in centers]
-    out = np.full(cur_mat.shape[0], np.nan)
     for d in range(cur_mat.shape[0]):
         lapses, dts = [], []
         for j, i0 in enumerate(idx):
-            a = curf[d, i0 - half : i0 + half] * taper
-            b = reff[i0 - half : i0 + half] * taper
+            a = curf[d, i0 - half : i0 + half]
             if a.size < 2 * half:
                 continue
+            a = a * taper
+            b = reff[i0 - half : i0 + half] * taper
             xc = np.correlate(a - a.mean(), b - b.mean(), mode="full")
             lags = np.arange(-(a.size - 1), a.size)
             keep = np.abs(lags) <= max_shift
@@ -532,7 +613,7 @@ def measure_wcc(
             k = int(np.argmax(xc))
             dts.append((lags[k] + _parabolic(xc, k)) / fs)
             lapses.append(centers[j])
-        if len(lapses) < 3:
+        if len(lapses) < MIN_SUBWINDOWS:
             continue
         out[d] = np.polyfit(np.asarray(lapses), np.asarray(dts), 1)[0]
     return out
@@ -587,12 +668,14 @@ def measure_dtw(
     changes (Yuan et al. 2021). NoisePy ``dtw_dvv``.
     """
     cur_mat = np.atleast_2d(cur_mat)
+    out = np.full(cur_mat.shape[0], np.nan)
+    sel = _causal_selection(t, clip_coda_window(t, window))  # causal branch only
+    if sel is None:
+        return out  # window outside the record
     reff = bandpass(ref, fs, *band)
     curf = bandpass(cur_mat, fs, *band)
-    sel = (t >= window[0]) & (t <= window[1])  # causal branch only
     tt = t[sel]
     max_lag = int(round(max_lag_s * fs))
-    out = np.full(cur_mat.shape[0], np.nan)
     for d in range(cur_mat.shape[0]):
         lag = _dtw_path(curf[d, sel], reff[sel], max_lag) / fs
         out[d] = -np.polyfit(tt, lag, 1)[0]
@@ -625,7 +708,11 @@ def _morlet_cwt(
 
 
 def _cwt_setup(t, window, band, nfreq):
-    """Causal crop + frequency grid + in-window mask shared by wavelet methods."""
+    """Causal crop + frequency grid + in-window mask shared by wavelet methods.
+
+    ``window`` must already be clipped (see :func:`clip_coda_window`); the
+    wavelet estimators return NaN before calling this when it is ``None``.
+    """
     pad = 3.0
     reg = (t >= 0) & (t <= window[1] + pad)
     tt = t[reg]
@@ -659,10 +746,13 @@ def measure_wxs(
     (Mao et al. 2020). Set ``unwrap=False`` to see the wrapped failure mode.
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reg, tt, freqs, wsel = _cwt_setup(t, window, band, nfreq)
+    out = np.full(cur_mat.shape[0], np.nan)
+    win = clip_coda_window(t, window)
+    if _causal_selection(t, win) is None:
+        return out  # window outside the record
+    reg, tt, freqs, wsel = _cwt_setup(t, win, band, nfreq)
     Wref = _morlet_cwt(ref[reg], fs, freqs, w0)
     Tg = np.broadcast_to(tt, (freqs.size, tt.size))[:, wsel].ravel()
-    out = np.full(cur_mat.shape[0], np.nan)
     for d in range(cur_mat.shape[0]):
         Wcur = _morlet_cwt(cur_mat[d, reg], fs, freqs, w0)
         Wxy = Wcur * np.conj(Wref)
@@ -697,7 +787,10 @@ def measure_wts(
     to large dv/v, like time-domain TS.
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reg, tt, freqs, wsel = _cwt_setup(t, window, band, nfreq)
+    win = clip_coda_window(t, window)
+    if _causal_selection(t, win) is None:
+        return np.full(cur_mat.shape[0], np.nan)  # window outside the record
+    reg, tt, freqs, wsel = _cwt_setup(t, win, band, nfreq)
     Wref = _morlet_cwt(ref[reg], fs, freqs, w0).real
     es = np.linspace(-eps_max, eps_max, n_eps)
     banks = []
@@ -738,7 +831,10 @@ def measure_wtdtw(
     likewise robust to large dv/v.
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reg, tt, freqs, wsel = _cwt_setup(t, window, band, nfreq=12)
+    win = clip_coda_window(t, window)
+    if _causal_selection(t, win) is None:
+        return np.full(cur_mat.shape[0], np.nan)  # window outside the record
+    reg, tt, freqs, wsel = _cwt_setup(t, win, band, nfreq=12)
     Wref = _morlet_cwt(ref[reg], fs, freqs, 6.0).real.sum(axis=0)
     max_lag = int(round(max_lag_s * fs))
     twin = tt[wsel]
@@ -886,6 +982,9 @@ def measure_inversion(
     preserves the long-term trend.
     """
     ndays = ccfs.shape[0]
+    win = clip_coda_window(t, window)
+    if win is None or int(_window_mask(t, win).sum()) < MIN_WINDOW_SAMPLES:
+        return np.full(ndays, np.nan)  # window outside the record
     edges = np.arange(0, ndays - block_days + 1, block_days)
     centers = edges + block_days // 2
     stacks = np.stack([ccfs[e : e + block_days].mean(axis=0) for e in edges])

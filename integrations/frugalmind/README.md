@@ -72,6 +72,11 @@ pixi run frugalmind-export --out datasets/
   pipeline, so scoring requires `codameter` importable (as sta_lta's code scorer
   requires ObsPy). The `gold` payload carries only `case_id` + tolerances, never
   the arrays, so the JSONL stays small and leak-free.
+- A `dvv_series` answer must give a value for at least 90 % of the days, or it
+  scores 0. A series is read only from a JSON array, never from numbers in prose.
+- `score_param_recommendation_detail` and `score_dvv_series_detail` return the
+  reason behind a score (`invalid_config`, `low_coverage`, `pipeline_error: ...`,
+  and so on). Use them when debugging a model's zeros.
 - Contract verified against `frugalmind` `DenolleGroupSuite` /
   `frugalmind.export.BenchmarkRow` / the family `make_scorer_from_spec` pattern.
   Run FrugalMind's own suite smoke tests after copying in.

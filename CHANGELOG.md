@@ -4,6 +4,56 @@ All notable changes to `codameter` will be documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `frugalmind.data_geometry`, `validate_config`, `score_config_on_data` and
+  `score_series_on_data`: score an agent's config or dv/v series on any
+  observed dataset (for example one loaded from a file), with a reason for
+  every zero (`unparseable`, `invalid_config`, `no_valid_days`,
+  `pipeline_error: ...`, `wrong_length`, `low_coverage`).
+  `score_param_recommendation_detail` and `score_dvv_series_detail` return
+  the same dicts for the golden cases.
+- `golden.save_observed` / `golden.load_observed`: write and read a
+  truth-free `.npz` of a case's observations, to hand to an agent sandbox
+  instead of the golden directory. Saving refuses data that carries truth.
+- `synthetic_demo.clip_coda_window`, shared by all seven estimators.
+- The `param_recommendation` prompt now states the record geometry: sampling
+  rate, Nyquist frequency, lag range and number of days. `_series_prompt`
+  takes an optional `data_file` and then points the agent at the `.npz` file
+  instead of `golden.observed()`, so a hidden case no longer needs its
+  secret recipes in the agent environment.
+
+### Fixed
+
+- A coda window that runs past the end of the correlation functions no
+  longer crashes MWCS and WCC (a NumPy broadcast error) or DTW and WTDTW (an
+  IndexError). Every estimator now clips the window to the available lags
+  and drops sub-windows that would run off the record. A window with nothing
+  usable left gives NaN for every day. Before, WCS and WTS silently returned
+  0 for every day and stretching returned `-eps_max`.
+- `score_param_recommendation` no longer hides codameter exceptions as a
+  score of 0, and no longer raises on junk such as a list estimator or
+  non-numeric band. An integral float `stack` (`10.0`) is accepted.
+- Prompts no longer synthesize the whole dataset just to count days.
+
+### Changed
+
+- **Scores change for some configs.** Configs that used to crash now run on
+  the clipped window and get a real score. Example on
+  `medium-earthquake_fault-02`: MWCS, band 1-5 Hz, window 10-60 s, stack 7,
+  moving reference went from 0 (crash) to 0.64. A window entirely outside
+  the record is now `invalid_config` (score 0); before, WCS scored 0.72 on
+  such a window because its all-zero output looked like a small dv/v.
+  Recommended configs and the golden manifest are unchanged.
+- **Series coverage rule.** `dvv_series` answers must give a finite value
+  for at least 90 % of the days (`min_coverage`); otherwise the score is 0.
+  Before, a series with only ten finite days was scored on those ten days.
+- `parse_series` no longer scrapes numbers out of prose when there is no
+  JSON array. With a known length it takes the first array of that length,
+  so a band quoted before the answer is skipped. JSON `null` becomes NaN.
+
 ## 0.3.0 — 2026-07-27
 
 ### Added

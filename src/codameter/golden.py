@@ -431,6 +431,65 @@ def observed(case_id: str, *, cache: bool = True) -> dict:
             if k not in TRUTH_KEYS}
 
 
+_OBSERVED_ARRAYS = ("ccfs", "channels")      # stored as float32
+_OBSERVED_AXES = ("t", "days")               # stored at full precision
+_OBSERVED_LABELS = ("fs", "use_case", "grade")
+
+
+def save_observed(data: dict, path: str | Path) -> None:
+    """Write the observables of a case to a truth-free NumPy ``.npz`` file.
+
+    This is the file to hand to an agent (or to put in an evaluation sandbox):
+    the daily correlation functions and their axes, nothing that reveals the
+    answer. Stored arrays:
+
+    - ``ccfs`` -- daily correlation functions, shape ``[days, lag samples]``
+      (float32).
+    - ``channels`` -- per-channel correlations ``[channels, days, lag samples]``
+      for multi-station cases only (float32).
+    - ``t`` -- lag time of each sample, in seconds (negative = acausal side).
+    - ``days`` -- day index of each row.
+    - ``fs`` -- sampling rate in Hz; ``use_case`` and ``grade`` labels when
+      present.
+
+    ``data`` is a dict like the one :func:`observed` returns. Raises
+    ``ValueError`` if it still carries any of :data:`TRUTH_KEYS`, so the ground
+    truth cannot be written by mistake. NumPy appends ``.npz`` to ``path`` if it
+    lacks that suffix.
+    """
+    leaked = [k for k in TRUTH_KEYS if k in data]
+    if leaked:
+        raise ValueError(
+            f"refusing to save observations that contain ground truth {leaked}; "
+            "pass golden.observed(case_id), not golden.generate(case_id)")
+    payload = {}
+    for k in _OBSERVED_ARRAYS:
+        if k in data:
+            payload[k] = np.asarray(data[k], np.float32)
+    for k in _OBSERVED_AXES:
+        payload[k] = np.asarray(data[k])
+    for k in _OBSERVED_LABELS:
+        if k in data:
+            payload[k] = np.asarray(data[k])
+    np.savez_compressed(path, **payload)
+
+
+def load_observed(path: str | Path) -> dict:
+    """Read a file written by :func:`save_observed` back into an observed dict.
+
+    ``fs`` comes back as a float and ``use_case`` / ``grade`` as strings, so the
+    result can be passed straight to :func:`recover` or
+    :func:`codameter.frugalmind.score_config_on_data`.
+    """
+    with np.load(path, allow_pickle=False) as z:
+        d = {k: z[k] for k in z.files}
+    d["fs"] = float(d["fs"])
+    for k in ("use_case", "grade"):
+        if k in d:
+            d[k] = str(d[k])
+    return d
+
+
 # ---------------------------------------------------------------------------
 # Metrics oracle
 # ---------------------------------------------------------------------------
