@@ -938,8 +938,8 @@ The codameter package, including the synthetic-demonstration module, the
 figure-generating scripts, and the literature survey that motivates this work, is
 openly available at <https://github.com/Denolle-Lab/codameter>. All figures are
 reproduced by `python literature/synthetic_dvv_demo.py`, the multiverse and
-deviation ranking by `python -m codameter.deviations`, and the Bayesian
-measurement model by `python -m codameter.uq_bayes`. The manuscript itself is
+deviation ranking by `python examples/demo_figures.py deviations`, and the
+Bayesian measurement model by `python examples/demo_figures.py bayes`. The manuscript itself is
 rendered from `paper/manuscript.qmd` by `python paper/build.py`.
 
 # Acknowledgements {.unnumbered}

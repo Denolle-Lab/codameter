@@ -128,3 +128,22 @@ matrix size manageable. If you pass a model whose last layer is
 unrealistically thin (i.e., not actually a half-space), you will get
 unexpected truncation. Always make the last layer thick (~50 km is
 conventional in the example configs).
+
+---
+
+## Golden benchmark lives in the private `codameter-testbench` package
+
+**Severity:** breaking change for benchmark users — no effect on measurement or
+interpretation.
+
+`codameter.golden`, `codameter.private_golden`, `codameter.frugalmind` and
+`codameter.bench` (and the `codameter-bench` / `codameter-private-golden`
+scripts) were removed from codameter and now ship in the private
+`codameter-testbench` package with the same module and function names
+(`from codameter_testbench import golden`). The tutorial truth curves
+(`volcano_truth`, `earthquake_truth`, `landslide_truth`, `groundwater_truth`)
+are in `examples/tutorial_curves.py`, outside the installed package. Reason:
+codameter is installed in agent sandboxes where dv/v measurement is
+benchmarked, and the installed package must hold no way to produce the answers.
+A pip-installed codameter therefore has no golden cases; use a source checkout
+for the tutorials and figures, and codameter-testbench for the benchmark.

@@ -24,9 +24,11 @@ depth inversion should consume. This is the measurement step done the way the
 #| label: setup
 import sys, numpy as np, matplotlib.pyplot as plt
 sys.path.insert(0, ".")
+sys.path.insert(0, "../examples")   # tutorial truth curves (not installed)
 from _synth import set_style, C
 set_style()
-from codameter.synthetic_demo import Synth, _days, daily_ccfs, volcano_truth, YEAR_D
+from codameter.synthetic_demo import Synth, _days, daily_ccfs, YEAR_D
+from tutorial_curves import volcano_truth
 from codameter import uq_bayes as B
 rng = np.random.default_rng(7)
 ```
@@ -149,7 +151,7 @@ assumed. It is the natural input to the GLS stress/depth inversion: supply
 - @eq-bayes, @eq-cd-bayes → `codameter.uq_bayes.gibbs_dvv` / `bayes_dvv_from_ccfs`
 - the processing ensemble → `codameter.uq_bayes.run_processing_ensemble`
 - the deviation ranking & multiverse that motivate it → `codameter.deviations`
-- run the figure standalone → `python -m codameter.uq_bayes`
+- run the figure standalone → `python examples/demo_figures.py bayes`
 :::
 
 ### References {.unnumbered}

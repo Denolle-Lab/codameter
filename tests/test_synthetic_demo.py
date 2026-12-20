@@ -14,10 +14,8 @@ from codameter.synthetic_demo import (
     branch_combines,
     branch_daily_ccfs,
     daily_ccfs,
-    earthquake_truth,
     impose_dvv,
     impose_dvv_branch,
-    landslide_truth,
     make_coda,
     make_freqdep_coda,
     measure,
@@ -26,6 +24,10 @@ from codameter.synthetic_demo import (
     measure_stretching,
     measure_stretching_moving,
     measure_wcc,
+)
+from tutorial_curves import (  # examples/, on sys.path via conftest
+    earthquake_truth,
+    landslide_truth,
     volcano_truth,
 )
 

@@ -6,7 +6,45 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## Unreleased
 
+### Changed (breaking)
+
+- **The golden benchmark moved to the private `codameter-testbench` package.**
+  `codameter.golden`, `codameter.private_golden`, `codameter.frugalmind` and
+  `codameter.bench` are removed from codameter, together with the
+  `codameter-bench` and `codameter-private-golden` console scripts, the `aws`
+  extra, `tests/data/golden/`, `integrations/frugalmind/`, `docker/`,
+  `docs/private-golden.md`, `scripts/plot_golden.py`,
+  `quarto/golden-datasets.qmd` and the `golden`, `frugalmind-export` and
+  `bench` pixi tasks. codameter is installed in agent sandboxes where dv/v
+  measurement is benchmarked, and the installed package must not be able to
+  regenerate benchmark answers. Module and function names are unchanged in the
+  new package: replace `from codameter import golden` with
+  `from codameter_testbench import golden` (same for `frugalmind`, `bench`,
+  `private_golden`). The entries below that name these modules now apply to
+  codameter-testbench.
+- **The tutorial truth curves left the installed package.**
+  `synthetic_demo.volcano_truth`, `earthquake_truth`, `landslide_truth` and
+  `groundwater_truth` now live in `examples/tutorial_curves.py` (source
+  checkout only; tests put `examples/` on `sys.path` in `conftest.py`). There
+  is no shim: one would put them back where an agent can import them.
+- The demo figure builders moved out of the package to
+  `examples/demo_figures.py` (`python examples/demo_figures.py
+  survey|deviations|bayes|all`, or `pixi run demo-figs`): all
+  `synthetic_demo.fig_*`, `synthetic_demo.FIGURES` and
+  `synthetic_demo.build_all`; `deviations.build_figs`; `uq_bayes.build_figs`
+  and `uq_bayes._build_bayes` (now `demo_figures.build_bayes`).
+  `python -m codameter.deviations` and `python -m codameter.uq_bayes` no longer
+  write figures.
+- `deviations.oat_effects(truth, ...)` and `deviations.multiverse(truth, ...)`
+  take the ground truth as a required first argument, a callable
+  `truth(days) -> dv/v` (previously hard-wired to the volcano curve).
+  `deviations.fig_deviation_ranking(rows)` and
+  `deviations.fig_multiverse_full(mv)` now require their input.
+
 ### Added
+
+- `tests/test_no_benchmark_answers.py`: fails if a benchmark module, a
+  tutorial truth curve or a golden case table creeps back into `src/codameter`.
 
 - `frugalmind.data_geometry`, `validate_config`, `score_config_on_data` and
   `score_series_on_data`: score an agent's config or dv/v series on any

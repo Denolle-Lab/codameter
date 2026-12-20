@@ -21,9 +21,10 @@ turns the per-application recommendations synthesized in
 - :data:`ELICITATION` -- the ordered questions the advisor asks a user, plus the
   keyword rules that infer the use case from free-text answers.
 
-This is the single importable source of truth. The golden-dataset generator
-(:mod:`codameter.golden`), the tests, and the ``codameter-advisor`` skill all
-read from here so the recommendation cannot silently diverge from the survey.
+This is the single importable source of truth. The tests, the
+``codameter-advisor`` skill and the private benchmark package
+(codameter-testbench) all read from here so the recommendation cannot silently
+diverge from the survey.
 """
 from __future__ import annotations
 
@@ -42,7 +43,8 @@ CONFIG_KEYS = ("estimator", "band", "window", "stack", "reference", "gate")
 #   synth   : synthesis geometry for a *matched* synthetic (fs, maxlag_s,
 #             t_coda_s, gen_band). High-frequency, shallow targets need a higher
 #             fs and a much shorter coda than the default volcano geometry.
-#   dvv     : name of the ground-truth generator (resolved in codameter.golden).
+#   dvv     : label of the dv/v motif a matched synthetic uses (resolved by the
+#             private codameter-testbench benchmark; not used by codameter).
 #   ranges / depth_note / key_rule / citations : rationale, for the advisor.
 # ---------------------------------------------------------------------------
 USE_CASES: dict[str, dict] = {

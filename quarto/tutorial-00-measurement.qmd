@@ -28,10 +28,12 @@ to the [marginal-errors](theory-measurement-uq.qmd) and
 #| label: setup
 import sys, numpy as np, matplotlib.pyplot as plt
 sys.path.insert(0, ".")
+sys.path.insert(0, "../examples")   # tutorial truth curves (not installed)
 from _synth import set_style, C
 set_style()
+from tutorial_curves import volcano_truth
 from codameter.synthetic_demo import (
-    Synth, _days, volcano_truth, daily_ccfs,
+    Synth, _days, daily_ccfs,
     add_clock_drift, add_seasonal_late_noise,
     stretching_cc, peak_dvv, measure_stretching, YEAR_D,
 )

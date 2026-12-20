@@ -42,7 +42,7 @@ From `literature/best_practices.md`, section "Cross-cutting methodology rules":
 - Quantify uncertainty explicitly (coherence-weighted phase error for MWCS, the
   Weaver/Clarke RMS bound for stretching). Keep `gate=True`.
 - Depth is set by band and coda lapse, not assumed. Do not reuse one coda window
-  across frequency bands (see the freqdep golden case).
+  across frequency bands (see `synthetic_demo.make_freqdep_coda`).
 - A long, stable reference and a consistent stacking scheme keep the long-term
   trend and seasonal amplitude unbiased. A `moving` reference erases slow trends;
   use `fixed` or `inversion` for a trend.

@@ -36,10 +36,12 @@ synthetic demonstration below).
 **known** ground-truth dv/v(t) per application, then recovers dv/v under
 different processing choices — so every gap between the recovered curve and the
 truth is an artefact of a *choice*, not of nature. The core (CCF synthesis,
-stretching & MWCS estimators, truth generators, figure builders) lives in the
-package at
+stretching & MWCS estimators) lives in the package at
 [`codameter.synthetic_demo`](../src/codameter/synthetic_demo.py) and is unit-
-tested in [`tests/test_synthetic_demo.py`](../tests/test_synthetic_demo.py).
+tested in [`tests/test_synthetic_demo.py`](../tests/test_synthetic_demo.py). The
+tutorial truth curves and the figure builders live outside the installed package,
+in [`examples/tutorial_curves.py`](../examples/tutorial_curves.py) and
+[`examples/demo_figures.py`](../examples/demo_figures.py).
 
 Run `pixi run python literature/synthetic_dvv_demo.py` → writes nine figures to
 `literature/figs/`. **All seven** NoisePy `monitoring_methods` estimators are
@@ -64,8 +66,8 @@ practice** and the **undocumented choices** that break intercomparability:
 | `demo_12_bayes.png` | Bayesian processing-ensemble inversion | Posterior dv/v + time-dependent data covariance C_d (`codameter.uq_bayes`) |
 
 Figures `demo_1`–`demo_9` come from `synthetic_dvv_demo.py`; `demo_10`–`demo_11`
-from `python -m codameter.deviations` (the deviation ranking + ultimate
-multiverse); `demo_12` from `python -m codameter.uq_bayes` (the Bayesian
+from `python examples/demo_figures.py deviations` (the deviation ranking + ultimate
+multiverse); `demo_12` from `python examples/demo_figures.py bayes` (the Bayesian
 measurement model — the *new* best practice that marginalises the processing
 choice into a single time-dependent covariance for downstream inversion).
 
