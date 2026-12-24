@@ -80,7 +80,8 @@ id_rsa.pub
 id_ed25519
 id_ed25519.pub
 
-# FrugalMind JSONL export is a derived artifact (regenerate: pixi run frugalmind-export).
+# FrugalMind JSONL export is a derived artifact (now produced by the private
+# codameter-testbench package; kept ignored in case an old export is lying around).
 # The frozen, hash-pinned copy lives in the FrugalMind repo / a HuggingFace mirror.
 /datasets/
 

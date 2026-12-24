@@ -335,6 +335,75 @@ def _window_mask(
     return (np.abs(t) >= w0) & (np.abs(t) <= w1)
 
 
+# Fewest lapse sub-windows (MWCS, WCC) needed to fit a delay-vs-lapse slope, and
+# fewest lag samples a coda window must hold before any estimator measures in it.
+MIN_SUBWINDOWS = 3
+MIN_WINDOW_SAMPLES = 3
+
+
+def clip_coda_window(
+    t: np.ndarray, window: tuple[float, float]
+) -> tuple[float, float] | None:
+    """Clip a coda window to the lag range the correlation functions cover.
+
+    The window is a lapse-time interval ``(start, end)`` in seconds, measured
+    from zero lag. The start cannot be negative and the end cannot exceed the
+    longest lag present, ``max|t|``. Returns the clipped ``(start, end)``, or
+    ``None`` when nothing of the window lies inside the record (or the window is
+    not two finite numbers). Every estimator calls this, so a window that runs
+    past the end of the correlation functions is measured on the part that
+    exists, and a window entirely outside them yields NaN, never a crash or a
+    silent zero.
+    """
+    try:
+        w0, w1 = float(window[0]), float(window[1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    t = np.asarray(t)
+    if t.size == 0 or not (np.isfinite(w0) and np.isfinite(w1)):
+        return None
+    w0 = max(w0, 0.0)
+    w1 = min(w1, float(np.max(np.abs(t))))
+    if w1 <= w0:
+        return None
+    return (w0, w1)
+
+
+def _causal_selection(t: np.ndarray, window: tuple[float, float] | None) -> np.ndarray | None:
+    """Boolean mask of causal lags inside a clipped window, or None if too short."""
+    if window is None:
+        return None
+    sel = (t >= window[0]) & (t <= window[1])
+    return sel if int(sel.sum()) >= MIN_WINDOW_SAMPLES else None
+
+
+def _subwindows(
+    t: np.ndarray,
+    window: tuple[float, float] | None,
+    subwin_s: float,
+    step_s: float,
+    fs: float,
+) -> tuple[np.ndarray, list[int], int] | None:
+    """Lapse sub-window centers for MWCS / WCC, restricted to the record.
+
+    Centers step through the clipped window; a center whose sub-window would run
+    past either end of the lag axis is dropped. Returns ``(centers, indices,
+    half)`` with ``half`` the sub-window half-width in samples, or ``None`` when
+    fewer than :data:`MIN_SUBWINDOWS` remain.
+    """
+    if window is None:
+        return None
+    half = int(round(subwin_s / 2 * fs))
+    if half < 1:
+        return None
+    centers = np.arange(window[0] + subwin_s / 2, window[1] - subwin_s / 2, step_s)
+    idx = [int(np.argmin(np.abs(t - tc))) for tc in centers]
+    keep = [j for j, i0 in enumerate(idx) if i0 - half >= 0 and i0 + half <= t.size]
+    if len(keep) < MIN_SUBWINDOWS:
+        return None
+    return centers[keep], [idx[j] for j in keep], half
+
+
 def _parabolic(y: np.ndarray, i: int) -> float:
     """Sub-sample peak offset (in index units) from a 3-point parabola fit."""
     if i <= 0 or i >= len(y) - 1:
@@ -370,9 +439,13 @@ def stretching_cc(
     builds references — see :func:`codameter.deviations.run_pipeline`).
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reff = ref if prefiltered else bandpass(ref, fs, *band)
     es = np.linspace(-eps_max, eps_max, n_eps)
-    sel = _window_mask(t, window, branch)
+    win = clip_coda_window(t, window)
+    sel = _window_mask(t, win, branch) if win is not None else None
+    if sel is None or int(sel.sum()) < MIN_WINDOW_SAMPLES:
+        # Window outside the record: no correlation can be measured.
+        return es, np.full((cur_mat.shape[0], es.size), np.nan)
+    reff = ref if prefiltered else bandpass(ref, fs, *band)
     trials = np.stack([np.interp(t / (1.0 + e), t, reff)[sel] for e in es])
     trials = trials / (np.linalg.norm(trials, axis=1, keepdims=True) + 1e-12)
     curf = (cur_mat if prefiltered else bandpass(cur_mat, fs, *band))[:, sel]
@@ -401,6 +474,8 @@ def eps_to_dvv(eps):
 def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Peak-pick a ``CC(epsilon, time)`` image → (dv/v per time, peak CC).
 
+    Rows that are not fully finite (a window outside the record) give NaN.
+
     Returns **physical dv/v** = ``-epsilon / (1 + epsilon)`` at the
     correlation peak (the exact map, :func:`eps_to_dvv`): the
     grid ``es`` holds stretch factors (the trial maps the reference through
@@ -409,10 +484,13 @@ def peak_dvv(es: np.ndarray, cc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     *dropped*. (Before v0.4.0 this returned epsilon itself, labeled dv/v.)
     """
     cc = np.atleast_2d(cc)
-    idx = np.argmax(cc, axis=1)
+    ok = np.all(np.isfinite(cc), axis=1)
+    idx = np.argmax(np.where(ok[:, None], cc, 0.0), axis=1)
     de = es[1] - es[0]
     eps = np.array([es[i] + _parabolic(cc[d], i) * de for d, i in enumerate(idx)])
-    return eps_to_dvv(eps), cc[np.arange(cc.shape[0]), idx]
+    peak = cc[np.arange(cc.shape[0]), idx]
+    dvv = eps_to_dvv(np.where(ok, eps, 0.0))
+    return np.where(ok, dvv, np.nan), np.where(ok, peak, np.nan)
 
 
 def measure_stretching(
@@ -518,7 +596,10 @@ def measure_stretching_trailing(
     refs = (head - tail) / float(ref_days)
     reffs = refs if prefiltered else bandpass(refs, fs, *band)
 
-    sel = _window_mask(t, window, branch)
+    win = clip_coda_window(t, window)
+    sel = _window_mask(t, win, branch) if win is not None else None
+    if sel is None or int(sel.sum()) < MIN_WINDOW_SAMPLES:
+        return dvv, cc_peak  # window outside the record: nothing to measure
     tsel = t[sel]
     curf = (
         cur_mat[ref_days:] if prefiltered else bandpass(cur_mat[ref_days:], fs, *band)
@@ -563,15 +644,16 @@ def measure_mwcs(
     dv/v (e.g. pre-failure landslides) where stretching stays robust.
     """
     cur_mat = np.atleast_2d(cur_mat)
+    out = np.full(cur_mat.shape[0], np.nan)
+    sub = _subwindows(t, clip_coda_window(t, window), subwin_s, step_s, fs)
+    if sub is None:
+        return out  # too few sub-windows inside the record
+    centers, idx_centers, half = sub
     reff = ref if prefiltered else bandpass(ref, fs, *band)
     curf = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
-    centers = np.arange(window[0] + subwin_s / 2, window[1] - subwin_s / 2, step_s)
-    half = int(round(subwin_s / 2 * fs))
     taper = np.hanning(2 * half)
     freqs = np.fft.rfftfreq(2 * half, 1.0 / fs)
     fsel = (freqs >= band[0]) & (freqs <= band[1])
-    out = np.full(cur_mat.shape[0], np.nan)
-    idx_centers = [int(np.argmin(np.abs(t - tc))) for tc in centers]
     B = []
     fc = []
     for i0 in idx_centers:
@@ -591,7 +673,7 @@ def measure_mwcs(
             dt = np.angle(X) / (2 * np.pi * fc[j])  # wraps at +/- 1/(2 fc)
             lapses.append(centers[j])
             dts.append(dt)
-        if len(lapses) < 3:
+        if len(lapses) < MIN_SUBWINDOWS:
             continue
         slope = np.polyfit(np.asarray(lapses), np.asarray(dts), 1)[0]
         out[d] = slope  # physical dv/v (see convention note)
@@ -619,21 +701,23 @@ def measure_wcc(
     the seven estimators in NoisePy's ``monitoring_methods`` (``wcc_dvv``).
     """
     cur_mat = np.atleast_2d(cur_mat)
+    out = np.full(cur_mat.shape[0], np.nan)
+    sub = _subwindows(t, clip_coda_window(t, window), subwin_s, step_s, fs)
+    if sub is None:
+        return out  # too few sub-windows inside the record
+    centers, idx, half = sub
     reff = ref if prefiltered else bandpass(ref, fs, *band)
     curf = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
-    centers = np.arange(window[0] + subwin_s / 2, window[1] - subwin_s / 2, step_s)
-    half = int(round(subwin_s / 2 * fs))
     taper = np.hanning(2 * half)
     max_shift = half
-    idx = [int(np.argmin(np.abs(t - tc))) for tc in centers]
-    out = np.full(cur_mat.shape[0], np.nan)
     for d in range(cur_mat.shape[0]):
         lapses, dts = [], []
         for j, i0 in enumerate(idx):
-            a = curf[d, i0 - half : i0 + half] * taper
-            b = reff[i0 - half : i0 + half] * taper
+            a = curf[d, i0 - half : i0 + half]
             if a.size < 2 * half:
                 continue
+            a = a * taper
+            b = reff[i0 - half : i0 + half] * taper
             xc = np.correlate(a - a.mean(), b - b.mean(), mode="full")
             lags = np.arange(-(a.size - 1), a.size)
             keep = np.abs(lags) <= max_shift
@@ -641,7 +725,7 @@ def measure_wcc(
             k = int(np.argmax(xc))
             dts.append((lags[k] + _parabolic(xc, k)) / fs)
             lapses.append(centers[j])
-        if len(lapses) < 3:
+        if len(lapses) < MIN_SUBWINDOWS:
             continue
         # slope of delay vs lapse is the stretch eps; exact map to dv/v
         out[d] = eps_to_dvv(np.polyfit(np.asarray(lapses), np.asarray(dts), 1)[0])
@@ -698,12 +782,14 @@ def measure_dtw(
     changes (Yuan et al. 2021). NoisePy ``dtw_dvv``.
     """
     cur_mat = np.atleast_2d(cur_mat)
+    out = np.full(cur_mat.shape[0], np.nan)
+    sel = _causal_selection(t, clip_coda_window(t, window))  # causal branch only
+    if sel is None:
+        return out  # window outside the record
     reff = ref if prefiltered else bandpass(ref, fs, *band)
     curf = cur_mat if prefiltered else bandpass(cur_mat, fs, *band)
-    sel = (t >= window[0]) & (t <= window[1])  # causal branch only
     tt = t[sel]
     max_lag = int(round(max_lag_s * fs))
-    out = np.full(cur_mat.shape[0], np.nan)
     for d in range(cur_mat.shape[0]):
         lag = _dtw_path(curf[d, sel], reff[sel], max_lag) / fs
         out[d] = np.polyfit(tt, lag, 1)[0]  # physical dv/v
@@ -736,7 +822,11 @@ def _morlet_cwt(
 
 
 def _cwt_setup(t, window, band, nfreq):
-    """Causal crop + frequency grid + in-window mask shared by wavelet methods."""
+    """Causal crop + frequency grid + in-window mask shared by wavelet methods.
+
+    ``window`` must already be clipped (see :func:`clip_coda_window`); the
+    wavelet estimators return NaN before calling this when it is ``None``.
+    """
     pad = 3.0
     reg = (t >= 0) & (t <= window[1] + pad)
     tt = t[reg]
@@ -771,10 +861,13 @@ def measure_wxs(
     (Mao et al. 2020). Set ``unwrap=False`` to see the wrapped failure mode.
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reg, tt, freqs, wsel = _cwt_setup(t, window, band, nfreq)
+    out = np.full(cur_mat.shape[0], np.nan)
+    win = clip_coda_window(t, window)
+    if _causal_selection(t, win) is None:
+        return out  # window outside the record
+    reg, tt, freqs, wsel = _cwt_setup(t, win, band, nfreq)
     Wref = _morlet_cwt(ref[reg], fs, freqs, w0)
     Tg = np.broadcast_to(tt, (freqs.size, tt.size))[:, wsel].ravel()
-    out = np.full(cur_mat.shape[0], np.nan)
     for d in range(cur_mat.shape[0]):
         Wcur = _morlet_cwt(cur_mat[d, reg], fs, freqs, w0)
         Wxy = Wcur * np.conj(Wref)
@@ -811,7 +904,10 @@ def measure_wts(
     to large dv/v, like time-domain TS.
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reg, tt, freqs, wsel = _cwt_setup(t, window, band, nfreq)
+    win = clip_coda_window(t, window)
+    if _causal_selection(t, win) is None:
+        return np.full(cur_mat.shape[0], np.nan)  # window outside the record
+    reg, tt, freqs, wsel = _cwt_setup(t, win, band, nfreq)
     Wref = _morlet_cwt(ref[reg], fs, freqs, w0).real
     es = np.linspace(-eps_max, eps_max, n_eps)
     banks = []
@@ -853,7 +949,10 @@ def measure_wtdtw(
     likewise robust to large dv/v.
     """
     cur_mat = np.atleast_2d(cur_mat)
-    reg, tt, freqs, wsel = _cwt_setup(t, window, band, nfreq=12)
+    win = clip_coda_window(t, window)
+    if _causal_selection(t, win) is None:
+        return np.full(cur_mat.shape[0], np.nan)  # window outside the record
+    reg, tt, freqs, wsel = _cwt_setup(t, win, band, nfreq=12)
     Wref = _morlet_cwt(ref[reg], fs, freqs, 6.0).real.sum(axis=0)
     max_lag = int(round(max_lag_s * fs))
     twin = tt[wsel]
@@ -1002,6 +1101,9 @@ def measure_inversion(
     preserves the long-term trend.
     """
     ndays = ccfs.shape[0]
+    win = clip_coda_window(t, window)
+    if win is None or int(_window_mask(t, win).sum()) < MIN_WINDOW_SAMPLES:
+        return np.full(ndays, np.nan)  # window outside the record
     edges = np.arange(0, ndays - block_days + 1, block_days)
     centers = edges + block_days // 2
     stacks = np.stack([ccfs[e : e + block_days].mean(axis=0) for e in edges])
@@ -1046,7 +1148,10 @@ def measure_inversion(
 
 
 # ---------------------------------------------------------------------------
-# Ground-truth dv/v(t) for each application
+# Time-axis helpers for synthetic dv/v(t) series. The tutorial ground-truth
+# curves (volcano, earthquake, landslide, groundwater) are not part of the
+# installed package: they live in ``examples/tutorial_curves.py`` and the figure
+# builders that use them in ``examples/demo_figures.py``.
 # ---------------------------------------------------------------------------
 def _days(years: float = 3.0) -> np.ndarray:
     return np.arange(0, int(years * YEAR_D))
@@ -1054,56 +1159,6 @@ def _days(years: float = 3.0) -> np.ndarray:
 
 def _seasonal(days: np.ndarray, amp: float, phase_d: float = 0.0) -> np.ndarray:
     return amp * np.sin(2 * np.pi * (days - phase_d) / YEAR_D)
-
-
-def volcano_truth(days: np.ndarray) -> np.ndarray:
-    """Slow pre-eruptive decline, a sharp drop, then co-eruptive recovery."""
-    erupt = int(2.0 * YEAR_D)
-    dvv = _seasonal(days, 0.0005, 60)
-    ramp = -0.0015 * np.clip((days - (erupt - 200)) / 200, 0, 1)  # slow inflation
-    drop = -0.004 * (days >= erupt) * np.exp(-(days - erupt).clip(0) / 90.0)
-    dvv = dvv + ramp + drop
-    return dvv
-
-
-def earthquake_truth(days: np.ndarray) -> np.ndarray:
-    """Flat, then a coseismic step, then gradual healing; plus seasonal.
-
-    The step is sharp (a few days) while healing is slow (~6-month timescale)
-    and only partial (~35 % permanent), as for coseismic damage that does not
-    fully recover — so a long stack visibly rounds off the step.
-    """
-    eq = int(1.5 * YEAR_D)
-    dvv = _seasonal(days, 0.0006, 30)
-    co = days >= eq
-    drop = -0.0022
-    tau = 160.0
-    dt = (days[co] - eq).astype(float)
-    heal = np.zeros_like(days, dtype=float)
-    heal[co] = drop * (0.35 + 0.65 * np.exp(-dt / tau))
-    return dvv + heal
-
-
-def landslide_truth(days: np.ndarray) -> np.ndarray:
-    """Rainfall-driven seasonal swing plus an accelerating pre-failure drop."""
-    fail = int(2.4 * YEAR_D)
-    dvv = _seasonal(days, 0.010, 120)  # ~1 % seasonal
-    pre = days >= (fail - 120)
-    x = np.clip((days - (fail - 120)) / 120.0, 0, 1)
-    dvv = dvv - 0.045 * (x**3) * pre  # accelerating to ~ -5 %
-    return dvv
-
-
-def groundwater_truth(days: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Two components: shallow (seasonal, large) and deep (slow drought trend).
-
-    Returns ``(shallow, deep)`` dv/v series so the *frequency band* choice —
-    which selects depth — recovers genuinely different curves.
-    """
-    shallow = _seasonal(days, 0.0015, 250) + 0.0  # strong seasonal, near-surface
-    drought = -0.0010 * np.clip((days - 0.5 * YEAR_D) / (2.0 * YEAR_D), 0, 1)
-    deep = 0.3 * _seasonal(days, 0.0015, 250) + drought  # muted seasonal + trend
-    return shallow, deep
 
 
 # ---------------------------------------------------------------------------
@@ -1136,8 +1191,9 @@ def _self_check() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Figures — shared by the CLI runner (literature/) and the Quarto page.
-# Each builder returns a Matplotlib Figure so callers choose to save or display.
+# Plot style and figure helpers. The figure builders themselves (fig_*,
+# FIGURES, build_all) live outside the installed package, in
+# ``examples/demo_figures.py``, because they draw on the tutorial curves.
 # ---------------------------------------------------------------------------
 def apply_style() -> None:
     import matplotlib as mpl
@@ -1254,209 +1310,6 @@ _MSTYLE = {
 }
 
 
-def fig_methods(seed: int = 11):
-    """Estimator choice — all seven NoisePy monitoring estimators (Yuan et al.
-    2021): agreement on small dv/v, distinct failure modes when it is large."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    band, win = (0.5, 2.0), (8.0, 35.0)
-    # (a) clean recovery across a range of small dv/v.
-    trues = np.linspace(-0.005, 0.005, 11)
-    cur = np.stack([impose_dvv(s.ref, s.t, x) for x in trues])
-    recs = {
-        m: measure(m, cur, s.ref, s.t, band=band, fs=s.fs, window=win) for m in METHODS
-    }
-    # (b) the same clean recovery, swept over the full +/-5 % range, to show
-    # exactly where and how each estimator family breaks from the 1:1 line.
-    trues_wide = np.linspace(-0.05, 0.05, 41)
-    cur_wide = np.stack([impose_dvv(s.ref, s.t, x) for x in trues_wide])
-    recs_wide = {
-        m: measure(m, cur_wide, s.ref, s.t, band=band, fs=s.fs, window=win)
-        for m in METHODS
-    }
-    # (c) a large, smoothly varying change (landslide pre-failure); decimate days
-    # so the per-day DTW/WTDTW warps stay fast.
-    days = _days(3.0)[::3]
-    truth = landslide_truth(days)
-    ccfs = daily_ccfs(s.t, [s.ref], [truth], fs=s.fs, snr=10.0, seed=seed)
-    bandL, winL = (2.0, 6.0), (2.0, 10.0)
-    sub = dict(subwin_s=2.0, step_s=1.0)  # short window needs short sub-windows
-    recL = {}
-    for m in METHODS:
-        kw = dict(band=bandL, fs=s.fs, window=winL)
-        if m in ("WCC", "MWCS"):
-            kw.update(sub)
-        recL[m] = measure(m, ccfs, s.ref, s.t, **kw)
-
-    fig, (axA, axB, axC) = plt.subplots(1, 3, figsize=(9.8, 3.6))
-    axA.plot([-0.5, 0.5], [-0.5, 0.5], color="0.6", lw=1, ls=":", label="1:1 (truth)")
-    for m in METHODS:
-        col, ls = _MSTYLE[m]
-        axA.plot(
-            trues * PCT,
-            recs[m] * PCT,
-            ls=ls,
-            marker="o",
-            ms=3,
-            lw=1.2,
-            color=col,
-            label=m,
-        )
-    axA.set(
-        xlabel="true dv/v (%)",
-        ylabel="recovered dv/v (%)",
-        title="(a) clean, small dv/v",
-    )
-    axA.legend(loc="upper left", fontsize=8, ncol=2)
-    axB.plot([-5, 5], [-5, 5], color="0.6", lw=1, ls=":", label="1:1 (truth)")
-    for m in METHODS:
-        col, ls = _MSTYLE[m]
-        axB.plot(
-            trues_wide * PCT,
-            recs_wide[m] * PCT,
-            ls=ls,
-            lw=1.3,
-            color=col,
-            alpha=0.9,
-            label=m,
-        )
-    axB.set(
-        xlabel="true dv/v (%)",
-        ylabel="recovered dv/v (%)",
-        title="(b) clean, $\\pm 5\\,\\%$ sweep",
-    )
-    axB.legend(loc="upper left", fontsize=7.5, ncol=2)
-    axC.plot(_yrs(days), truth * PCT, color=C["truth"], lw=2.6, label="truth")
-    for m in METHODS:
-        col, ls = _MSTYLE[m]
-        axC.plot(
-            _yrs(days), recL[m] * PCT, ls=ls, color=col, lw=1.2, alpha=0.9, label=m
-        )
-    axC.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="(c) large dv/v — MWCS cycle-skips",
-    )
-    axC.legend(loc="lower left", fontsize=8, ncol=2)
-    fig.tight_layout()
-    return fig
-
-
-def fig_aggregation(seed: int = 88):
-    """Cross-component aggregation for one station pair, two ways that propagate
-    uncertainty differently: peak-pick each component then average the dv/v, vs
-    average the CC(epsilon, t) images first then peak-pick once."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    days = _days(3.0)
-    # A modest-amplitude signal so the *workflow* differences are visible (they
-    # are set by noise, ~0.04 %, and would be dwarfed by a large dv/v).
-    truth = _seasonal(days, 0.0012, 60)
-    truth = truth - 0.0008 * (days >= int(1.5 * YEAR_D))
-    band, win = (0.5, 2.0), (8.0, 35.0)
-    snrs = [14.0, 11.0, 9.0, 1.0, 0.8, 0.6]  # three good, three poor components
-    images = []
-    for c, snr in enumerate(snrs):
-        _, refc = make_coda(maxlag_s=s.maxlag_s, fs=s.fs, seed=100 + c)
-        ccfs = daily_ccfs(s.t, [refc], [truth], fs=s.fs, snr=snr, seed=seed + c)
-        es, cc = stretching_cc(ccfs, refc, s.t, band=band, fs=s.fs, window=win)
-        images.append(cc)
-    images = np.array(images)  # [ncomp, ndays, n_eps]
-    dvv_c, cc_c = zip(*[peak_dvv(es, im) for im in images], strict=True)
-    dvv_c, cc_c = np.array(dvv_c), np.clip(np.array(cc_c), 0, None)
-    # Approach A — peak per component, then average across components. Its
-    # uncertainty is the *ensemble spread* of the per-component picks (the grey
-    # lines), inflated by the poor components.
-    A_unw = dvv_c.mean(axis=0)
-    A_wt = (cc_c * dvv_c).sum(axis=0) / (cc_c.sum(axis=0) + 1e-12)
-    # Approach B — average the CC images, then peak-pick once. Its uncertainty is
-    # the *local width of the averaged CC peak* (a half-max/FWHM-style width
-    # around the peak, not a moment over the full search range -- the latter is
-    # dominated by the width of the epsilon search window itself, not by how
-    # sharp the peak actually is, and barely varies day to day).
-    mean_img = images.mean(axis=0)
-    B, _ = peak_dvv(es, mean_img)
-    peak_val = mean_img.max(axis=1)
-    w_local = np.clip(mean_img - (peak_val / 2.0)[:, None], 0, None)
-    mu_local = (w_local * es).sum(1) / w_local.sum(1)
-    sig_B = np.sqrt((w_local * (es - mu_local[:, None]) ** 2).sum(1) / w_local.sum(1))
-
-    # Shared y-limits so (a) and (b) are directly comparable, sized to fit
-    # Approach A's real (unclipped) excursions -- the per-component grey lines
-    # go further still (poor components swing to +/-6 %) but are background
-    # context, not the point, so they are allowed to clip at the edges.
-    ylim = (-1.4, 1.4)
-
-    fig, (axA, axB) = plt.subplots(1, 2, figsize=(6.9, 3.6))
-    for d in dvv_c:
-        axA.plot(_yrs(days), d * PCT, color="0.8", lw=0.4)
-    axA.plot(
-        _yrs(days),
-        A_unw * PCT,
-        color=C["bad"],
-        lw=0.7,
-        alpha=0.6,
-        label="A: avg dv/v (unweighted)",
-    )
-    axA.plot(
-        _yrs(days),
-        A_wt * PCT,
-        color=C["landslide"],
-        lw=0.7,
-        alpha=0.6,
-        label="A: avg dv/v (CC-weighted)",
-    )
-    axA.fill_between(
-        _yrs(days),
-        (B - sig_B) * PCT,
-        (B + sig_B) * PCT,
-        color=C["groundwater"],
-        alpha=0.18,
-        lw=0,
-        label="B uncertainty = CC-peak width",
-    )
-    axA.plot(
-        _yrs(days),
-        B * PCT,
-        color=C["groundwater"],
-        lw=1.8,
-        label="B: avg CC images, then peak",
-    )
-    axA.plot(_yrs(days), truth * PCT, color=C["truth"], lw=2.4, label="truth")
-    axA.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        ylim=ylim,
-        title="(a) Component aggregation: three recipes",
-    )
-    leg = axA.legend(loc="lower left", fontsize=7.5, frameon=True)
-    leg.get_frame().set(facecolor="white", alpha=0.9, edgecolor="0.7")
-    extent = [_yrs(days)[0], _yrs(days)[-1], es[0] * PCT, es[-1] * PCT]
-    im = axB.imshow(
-        mean_img.T,
-        aspect="auto",
-        origin="lower",
-        extent=extent,
-        cmap="magma_r",  # reversed: dark = high CC, matching the paper's convention
-        vmin=0,
-    )
-    cbar = fig.colorbar(im, ax=axB, pad=0.02)
-    cbar.set_label("coherence CC (dark = high)")
-    axB.plot(_yrs(days), B * PCT, color="white", lw=1.2, label="peak of mean CC (B)")
-    axB.plot(_yrs(days), truth * PCT, color="black", lw=1.0, ls="--", label="truth")
-    axB.set(
-        xlabel="time (years)",
-        ylabel="dv/v candidate (%)",
-        ylim=ylim,
-        title="(b) averaged CC(dv/v, t) image (B)",
-    )
-    axB.legend(loc="upper right", fontsize=8)
-    fig.tight_layout()
-    return fig
-
-
 def network_dvv(
     truth: np.ndarray,
     *,
@@ -1523,538 +1376,6 @@ def network_dvv(
     }
 
 
-def fig_uncertainty(seed: int = 123):
-    """Station-pair aggregation: the recovered dv/v agrees across schemes, but the
-    *reported uncertainty* differs by ~√N — so the same network gives a
-    'significant' or 'not significant' change on an undocumented choice."""
-    import matplotlib.pyplot as plt
-
-    days = _days(3.0)
-    truth = _seasonal(days, 0.0012, 60) - 0.0008 * (days >= int(1.5 * YEAR_D))
-    R = network_dvv(truth, seed=seed)
-    schemes = [
-        ("weighted_se", C["landslide"], "CC-weighted, std. error"),
-        ("unweighted_se", C["groundwater"], "unweighted, std. error"),
-        ("unweighted_sd", C["bad"], "unweighted, std. deviation"),
-    ]
-    yr = _yrs(days)
-
-    fig, (axA, axB) = plt.subplots(1, 2, figsize=(6.9, 3.6))
-    axA.plot(yr, truth * PCT, color=C["truth"], lw=2.4, label="network truth")
-    for key, col, lab in schemes:
-        m, sg = R[key]["dvv"], R[key]["sigma"]
-        axA.fill_between(
-            yr, (m - sg) * PCT, (m + sg) * PCT, color=col, alpha=0.18, lw=0
-        )
-        axA.plot(yr, m * PCT, color=col, lw=1.0, alpha=0.9, label=lab)
-    axA.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        ylim=(-0.35, 0.3),
-        title="(a) same mean, different error bands",
-    )
-    axA.legend(loc="lower left", fontsize=8)
-    meds = {}
-    for key, col, lab in schemes:
-        sg = R[key]["sigma"] * PCT
-        axB.plot(yr, sg, color=col, lw=1.3, label=lab)
-        meds[key] = float(np.median(sg))
-    ratio = meds["unweighted_sd"] / meds["weighted_se"]
-    axB.set(
-        xlabel="time (years)",
-        ylabel=r"reported 1$\sigma$ on dv/v (%)",
-        title=f"(b) the error bar is a choice (≈{ratio:.1f}× range)",
-    )
-    axB.legend(loc="upper left", fontsize=8)
-    fig.tight_layout()
-    return fig
-
-
-def fig_network_pairs(seed: int = 123):
-    """The per-pair spread that Fig. fig:uncertainty's network-level view hides.
-
-    A basin-scale, urban ambient-noise deployment (in the style of the San
-    Gabriel Valley groundwater network of Clements & Denolle 2018 -- an
-    illustrative, not a literal, reproduction of that network's exact station
-    geometry) has station pairs of heterogeneous quality: some pairs sit on
-    thick, well-coupled sediment with high SNR, others are noisier. Plotting
-    the individual per-pair dv/v(t) curves (not just the network-aggregate
-    mean and its error bars, as in Fig. fig:uncertainty) shows that the true
-    pair-to-pair spread is wider than any of the three network conventions'
-    error bars communicate on their own.
-    """
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import Normalize
-
-    days = _days(3.0)
-    truth = _seasonal(days, 0.0012, 60) - 0.0008 * (days >= int(1.5 * YEAR_D))
-    R = network_dvv(truth, seed=seed)
-    pair_dvv, pair_snr = R["pair_dvv"], R["pair_snr"]
-    yr = _yrs(days)
-
-    fig, ax = plt.subplots(figsize=(6.0, 4.0))
-    order = np.argsort(-pair_snr)  # best SNR first, for a readable legend/colour ramp
-    cmap = plt.get_cmap("viridis")
-    for rank, p in enumerate(order):
-        ax.plot(
-            yr,
-            pair_dvv[p] * PCT,
-            color=cmap(rank / max(1, len(order) - 1)),
-            lw=0.9,
-            alpha=0.85,
-        )
-    ax.plot(yr, truth * PCT, color=C["truth"], lw=2.4, label="network truth")
-    lo = np.nanmin(pair_dvv, axis=0) * PCT
-    hi = np.nanmax(pair_dvv, axis=0) * PCT
-    ax.fill_between(
-        yr, lo, hi, color="0.5", alpha=0.15, lw=0, label="individual-pair range"
-    )
-    sm = plt.cm.ScalarMappable(
-        cmap=cmap, norm=Normalize(vmin=pair_snr.min(), vmax=pair_snr.max())
-    )
-    cbar = fig.colorbar(sm, ax=ax, pad=0.02)
-    cbar.set_label("pair SNR")
-    ax.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="Individual station-pair dv/v -- wider than the network error bar",
-    )
-    ax.legend(loc="lower left", fontsize=8.5)
-    fig.tight_layout()
-    return fig
-
-
-def fig_window_band(seed: int = 66):
-    """Coda window must scale with frequency band: a fixed late window is full of
-    signal at low frequency but pure noise at high frequency."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    tf, cf = make_freqdep_coda(fs=s.fs, seed=2)
-    days = _days(2.0)
-    truth = _seasonal(days, 0.0015, 60) - 0.0008 * days / days[-1]
-    ccfs = daily_ccfs(
-        tf, [cf], [truth], fs=s.fs, snr=15.0, gen_band=(0.2, 8.0), seed=seed
-    )
-    lowb, hib = (0.3, 0.8), (3.0, 6.0)
-    fixed_w, adapt_w = (20.0, 40.0), (3.0, 12.0)
-    hi_fixed, _ = measure_stretching(ccfs, cf, tf, band=hib, fs=s.fs, window=fixed_w)
-    hi_adapt, _ = measure_stretching(ccfs, cf, tf, band=hib, fs=s.fs, window=adapt_w)
-
-    env_lo = _envelope(bandpass(cf, s.fs, *lowb), s.fs)
-    env_hi = _envelope(bandpass(cf, s.fs, *hib), s.fs)
-    norm = env_lo.max()
-    floor = env_lo[(np.abs(tf) > 45)].mean() / norm  # late-lapse noise proxy
-
-    fig, (axA, axB) = plt.subplots(1, 2, figsize=(6.9, 3.6))
-    m = tf >= 0
-    axA.semilogy(
-        tf[m], env_lo[m] / norm, color=C["alt"], lw=1.5, label="low band 0.3–0.8 Hz"
-    )
-    axA.semilogy(
-        tf[m],
-        env_hi[m] / norm,
-        color=C["groundwater"],
-        lw=1.5,
-        label="high band 3–6 Hz",
-    )
-    axA.axhline(max(floor, 1e-3), color="0.5", ls=":", lw=1, label="noise floor")
-    axA.axvspan(*fixed_w, color=C["bad"], alpha=0.15, lw=0)
-    axA.axvspan(*adapt_w, color=C["groundwater"], alpha=0.12, lw=0)
-    axA.set(
-        xlabel="lapse time (s)",
-        ylabel="coda envelope (norm.)",
-        ylim=(1e-3, 2),
-        title="(a) high-frequency coda decays first",
-    )
-    axA.legend(loc="upper right", fontsize=8.5)
-    axA.text(30, 1.1e-3, "fixed 20–40 s\n= noise here", color=C["bad"], fontsize=8)
-    axB.plot(_yrs(days), truth * PCT, color=C["truth"], lw=2.4, label="truth")
-    axB.plot(
-        _yrs(days),
-        hi_fixed * PCT,
-        color=C["bad"],
-        lw=1.0,
-        alpha=0.9,
-        label="high band, fixed 20–40 s window",
-    )
-    axB.plot(
-        _yrs(days),
-        hi_adapt * PCT,
-        color=C["groundwater"],
-        lw=1.0,
-        alpha=0.9,
-        label="high band, adapted 3–12 s window",
-    )
-    axB.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="(b) low-band window at high band -> noise",
-    )
-    leg = axB.legend(loc="lower left", fontsize=8.5, frameon=True)
-    leg.get_frame().set(facecolor="white", alpha=0.9, edgecolor="0.7")
-    fig.tight_layout()
-    return fig
-
-
-def fig_window_envelope(seed: int = 71):
-    """The coda window / frequency-band covariation, and an automatic fix.
-
-    Three bands, each with its own :func:`coda_window_from_envelope` detection:
-    (a) the smoothed envelopes with the detected window marked per band,
-    showing the window shrinking automatically as the band moves to higher
-    frequency. (b) dv/v RMS against the known truth for a single universal
-    fixed window (chosen for the low band) versus each band's own
-    envelope-derived window -- the fixed window is fine at low frequency but
-    catastrophic at high frequency, where it samples almost pure noise; the
-    envelope-derived window recovers the truth at every band without being
-    told the band in advance.
-    """
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    fs = s.fs
-    tf, cf = make_freqdep_coda(fs=fs, seed=2)
-    bands = [(0.3, 0.8), (1.0, 2.5), (3.0, 6.0)]
-    band_labels = ["low 0.3–0.8 Hz", "mid 1.0–2.5 Hz", "high 3.0–6.0 Hz"]
-    band_cols = [C["alt"], C["landslide"], C["groundwater"]]
-    fixed_window = (10.0, 30.0)  # a single universal window, ignoring the band
-
-    ref_stack = daily_ccfs(
-        tf, [cf], [np.zeros(60)], fs=fs, snr=8.0, gen_band=(0.2, 8.0), seed=5
-    ).mean(axis=0)
-    days = _days(1.5)[::3]
-    truth = _seasonal(days, 0.0015, 60)
-
-    windows, rms_fixed, rms_adapt = [], [], []
-    fig, (axA, axB) = plt.subplots(1, 2, figsize=(6.9, 3.6))
-    m = tf >= 0
-    for band, lab, col in zip(bands, band_labels, band_cols, strict=True):
-        t1, t2 = coda_window_from_envelope(tf, ref_stack, fs, band)
-        windows.append((t1, t2))
-        env = _envelope(bandpass(ref_stack, fs, *band), fs, smooth_s=1.5)
-        norm = env[m].max()
-        axA.semilogy(tf[m], env[m] / norm, color=col, lw=1.4, label=lab)
-        axA.axvspan(t1, t2, color=col, alpha=0.12, lw=0)
-
-        ccfs = daily_ccfs(
-            tf, [cf], [truth], fs=fs, snr=8.0, gen_band=(0.2, 8.0), seed=seed
-        )
-        rf, _ = measure_stretching(ccfs, cf, tf, band=band, fs=fs, window=fixed_window)
-        ra, _ = measure_stretching(ccfs, cf, tf, band=band, fs=fs, window=(t1, t2))
-        v = np.isfinite(rf)
-        rms_fixed.append(float(np.sqrt(np.mean((rf[v] - truth[v]) ** 2))) * PCT)
-        v = np.isfinite(ra)
-        rms_adapt.append(float(np.sqrt(np.mean((ra[v] - truth[v]) ** 2))) * PCT)
-
-    axA.set(
-        xlabel="lapse time (s)",
-        ylabel="coda envelope (norm.)",
-        ylim=(1e-3, 2),
-        title="(a) window shrinks with frequency",
-    )
-    axA.legend(loc="upper right", fontsize=8)
-
-    x = np.arange(len(bands))
-    w = 0.35
-    axB.bar(
-        x - w / 2, rms_fixed, width=w, color=C["bad"], label="universal fixed window"
-    )
-    axB.bar(
-        x + w / 2,
-        rms_adapt,
-        width=w,
-        color=C["groundwater"],
-        label="envelope-adaptive window",
-    )
-    axB.set_yscale("log")
-    axB.set(
-        xticks=x,
-        xticklabels=band_labels,
-        ylabel="RMS error vs truth (dv/v, %, log)",
-        title="(b) fixed window fails at high band",
-    )
-    axB.tick_params(axis="x", labelsize=7.5, rotation=15)
-    axB.legend(loc="upper left", fontsize=8)
-    fig.tight_layout()
-    return fig
-
-
-def fig_stacking(seed: int = 22):
-    """Earthquake: stack length trades noise against coseismic-step sharpness."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    days = _days(3.0)
-    truth = earthquake_truth(days)
-    ccfs = daily_ccfs(s.t, [s.ref], [truth], fs=s.fs, snr=4.0, seed=seed)
-    band, window = (0.5, 2.0), (8.0, 40.0)
-    fig, ax = plt.subplots(figsize=(5.8, 3.8))
-    ax.plot(_yrs(days), truth * PCT, color=C["truth"], lw=2.4, label="ground truth")
-    for k, col in [(1, C["bad"]), (10, C["earthquake"]), (45, C["alt"])]:
-        rec, _ = measure_stretching(
-            _trailing_stack(ccfs, k), s.ref, s.t, band=band, fs=s.fs, window=window
-        )
-        lab = "1-day (noisy)" if k == 1 else f"{k}-day stack"
-        ax.plot(_yrs(days), rec * PCT, color=col, lw=1.4, alpha=0.9, label=lab)
-    ax.axvline(1.5, color="0.6", ls="--", lw=1)
-    ax.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="Stack length trades noise vs coseismic-step sharpness",
-    )
-    ax.legend(loc="lower left")
-    fig.tight_layout()
-    return fig
-
-
-def fig_reference(seed: int = 33):
-    """Reference strategy: total-stack vs moving vs Brenguier (2014) inversion."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    days = _days(3.0)
-    truth = volcano_truth(days)
-    ccfs = daily_ccfs(s.t, [s.ref], [truth], fs=s.fs, snr=6.0, seed=seed)
-    band, window = (0.5, 2.0), (8.0, 40.0)
-    total_ref = ccfs[: int(0.8 * YEAR_D)].mean(axis=0)
-    rec_total, _ = measure_stretching(
-        ccfs, total_ref, s.t, band=band, fs=s.fs, window=window
-    )
-    rec_move = measure_stretching_moving(
-        ccfs, s.t, band=band, fs=s.fs, window=window, ref_days=60
-    )
-    rec_inv = measure_inversion(
-        ccfs, s.t, band=band, fs=s.fs, window=window, block_days=10
-    )
-    fig, ax = plt.subplots(figsize=(5.8, 3.8))
-    ax.plot(_yrs(days), truth * PCT, color=C["truth"], lw=2.4, label="ground truth")
-    ax.plot(
-        _yrs(days),
-        rec_total * PCT,
-        color="0.6",
-        lw=0.9,
-        alpha=0.8,
-        label="total-stack reference (noisy)",
-    )
-    ax.plot(
-        _yrs(days),
-        rec_move * PCT,
-        color=C["bad"],
-        lw=1.4,
-        label="60-day moving reference (trend erased)",
-    )
-    ax.plot(
-        _yrs(days),
-        rec_inv * PCT,
-        color=C["groundwater"],
-        lw=1.8,
-        label="Brenguier 2014 inversion (keeps trend)",
-    )
-    ax.axvline(2.0, color="0.6", ls="--", lw=1)
-    ax.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="Reference strategy: moving reference erases the trend",
-    )
-    ax.legend(loc="lower left", fontsize=8.5)
-    fig.tight_layout()
-    return fig
-
-
-def fig_artifacts(seed: int = 77):
-    """Two deviations that inject *spurious* dv/v: a station clock error and
-    seasonal noise contaminating the late coda."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    band = (0.5, 2.0)
-    # (a) Clock drift on an otherwise stable medium.
-    days = _days(2.0)
-    flat = _seasonal(days, 0.0003, 40)
-    ccfs = daily_ccfs(s.t, [s.ref], [flat], fs=s.fs, snr=12.0, seed=seed)
-    clk = add_clock_drift(ccfs, s.t, drift_s_per_day=0.0008)
-    win = (8.0, 35.0)
-    caus, _ = measure_stretching(
-        clk, s.ref, s.t, band=band, fs=s.fs, window=win, branch="causal"
-    )
-    acau, _ = measure_stretching(
-        clk, s.ref, s.t, band=band, fs=s.fs, window=win, branch="acausal"
-    )
-
-    # (b) Seasonal noise confined to the late coda.
-    days2 = _days(3.0)
-    truth2 = _seasonal(days2, 0.0003, 40)
-    base = daily_ccfs(s.t, [s.ref], [truth2], fs=s.fs, snr=14.0, seed=seed + 1)
-    noisy = add_seasonal_late_noise(
-        base, s.t, days2, fs=s.fs, onset_s=25.0, dvv_amp=0.004, seed=9
-    )
-    early, _ = measure_stretching(noisy, s.ref, s.t, band=band, fs=s.fs, window=(8, 18))
-    late, _ = measure_stretching(noisy, s.ref, s.t, band=band, fs=s.fs, window=(28, 45))
-
-    fig, (axA, axB) = plt.subplots(1, 2, figsize=(6.9, 3.6))
-    axA.axhline(0, color=C["truth"], lw=2.0, label="truth (no change)")
-    axA.plot(_yrs(days), caus * PCT, color=C["volcano"], lw=1.1, label="causal branch")
-    axA.plot(
-        _yrs(days), acau * PCT, color=C["landslide"], lw=1.1, label="acausal branch"
-    )
-    axA.set(
-        xlabel="time (years)",
-        ylabel="apparent dv/v (%)",
-        title="(a) clock drift splits the branches",
-    )
-    axA.legend(loc="upper left", fontsize=8.5)
-    axB.plot(_yrs(days2), truth2 * PCT, color=C["truth"], lw=2.2, label="truth")
-    axB.plot(
-        _yrs(days2),
-        early * PCT,
-        color=C["groundwater"],
-        lw=1.0,
-        alpha=0.9,
-        label="early 8–18 s window (clean)",
-    )
-    axB.plot(
-        _yrs(days2),
-        late * PCT,
-        color=C["bad"],
-        lw=1.0,
-        alpha=0.9,
-        label="late 28–45 s window (contaminated)",
-    )
-    axB.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="(b) late-coda noise -> spurious cycle",
-    )
-    leg = axB.legend(loc="lower left", fontsize=8.5, frameon=True)
-    leg.get_frame().set(facecolor="white", alpha=0.9, edgecolor="0.7")
-    fig.tight_layout()
-    return fig
-
-
-def fig_frequency_depth(seed: int = 44):
-    """Groundwater: frequency band selects depth — and a different signal."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    days = _days(3.0)
-    shallow, deep = groundwater_truth(days)
-    _, ref_lo = make_coda(maxlag_s=s.maxlag_s, fs=s.fs, band=(0.2, 0.8), seed=4)
-    _, ref_hi = make_coda(maxlag_s=s.maxlag_s, fs=s.fs, band=(1.5, 6.0), seed=5)
-    ccfs = daily_ccfs(
-        s.t,
-        [ref_lo, ref_hi],
-        [deep, shallow],
-        fs=s.fs,
-        snr=12.0,
-        gen_band=(0.1, 8.0),
-        seed=seed,
-    )
-    rec_hi, _ = measure_stretching(
-        ccfs, ref_lo + ref_hi, s.t, band=(1.5, 6.0), fs=s.fs, window=(5.0, 25.0)
-    )
-    rec_lo, _ = measure_stretching(
-        ccfs, ref_lo + ref_hi, s.t, band=(0.2, 0.8), fs=s.fs, window=(12.0, 45.0)
-    )
-    fig, ax = plt.subplots(figsize=(5.8, 3.8))
-    ax.plot(
-        _yrs(days),
-        shallow * PCT,
-        color=C["truth"],
-        lw=2.2,
-        label="truth — shallow (seasonal)",
-    )
-    ax.plot(
-        _yrs(days),
-        deep * PCT,
-        color="0.55",
-        lw=2.2,
-        ls="--",
-        label="truth — deep (drought trend)",
-    )
-    ax.plot(
-        _yrs(days),
-        rec_hi * PCT,
-        color=C["groundwater"],
-        lw=1.4,
-        alpha=0.9,
-        label="high band 1.5-6 Hz -> shallow",
-    )
-    ax.plot(
-        _yrs(days),
-        rec_lo * PCT,
-        color=C["alt"],
-        lw=1.4,
-        alpha=0.9,
-        label="low band 0.2-0.8 Hz -> deep",
-    )
-    ax.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="Frequency band selects depth — and a different signal",
-    )
-    ax.legend(loc="lower left", ncol=2, fontsize=8.5)
-    fig.tight_layout()
-    return fig
-
-
-def fig_multiverse(seed: int = 55):
-    """One dataset, many defensible pipelines: the forking-paths spread."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    days = _days(3.0)
-    truth = volcano_truth(days)
-    ccfs = daily_ccfs(s.t, [s.ref], [truth], fs=s.fs, snr=7.0, seed=seed)
-    early_ref = ccfs[: int(0.7 * YEAR_D)].mean(axis=0)
-    bands = [(0.3, 1.0), (0.5, 2.0), (1.0, 3.0)]
-    windows = [(6, 20), (10, 30), (15, 45)]
-    stacks = [1, 10, 30]
-    fig, ax = plt.subplots(figsize=(5.8, 3.8))
-    curves = []
-    for band in bands:
-        for window in windows:
-            for k in stacks:
-                rec, _ = measure_stretching(
-                    _trailing_stack(ccfs, k),
-                    early_ref,
-                    s.t,
-                    band=band,
-                    fs=s.fs,
-                    window=window,
-                )
-                curves.append(rec)
-                ax.plot(_yrs(days), rec * PCT, color=C["alt"], lw=0.5, alpha=0.15)
-    curves = np.array(curves)
-    lo, hi = np.nanpercentile(curves, [10, 90], axis=0)
-    ax.fill_between(
-        _yrs(days),
-        lo * PCT,
-        hi * PCT,
-        color=C["alt"],
-        alpha=0.18,
-        lw=0,
-        label="10–90% across pipelines",
-    )
-    ax.plot(
-        _yrs(days),
-        np.nanmedian(curves, 0) * PCT,
-        color=C["alt"],
-        lw=1.6,
-        label=f"median of {len(curves)} pipelines",
-    )
-    ax.plot(_yrs(days), truth * PCT, color=C["truth"], lw=2.4, label="ground truth")
-    ax.axvline(2.0, color="0.6", ls="--", lw=1)
-    ax.set(
-        xlabel="time (years)",
-        ylabel="dv/v (%)",
-        title="One dataset, 27 defensible pipelines",
-    )
-    ax.legend(loc="lower left", ncol=2, fontsize=8.5)
-    fig.tight_layout()
-    return fig
-
-
 def branch_combines(dc: np.ndarray, da: np.ndarray) -> dict[str, np.ndarray]:
     """Ways to combine a causal and acausal per-branch dv/v into one series.
 
@@ -2067,153 +1388,6 @@ def branch_combines(dc: np.ndarray, da: np.ndarray) -> dict[str, np.ndarray]:
     greatest = np.where(dc <= da, dc, da)  # more-negative branch
     abs_greatest = np.where(np.abs(dc) >= np.abs(da), dc, da)
     return {"mean": mean, "greatest": greatest, "abs_greatest": abs_greatest}
-
-
-def fig_branch_asymmetry(seed: int = 131):
-    """Causal vs acausal branch dv/v: when the two branches disagree, averaging
-    dilutes a localized structural change, but "take the side of greatest change"
-    manufactures a bias at low SNR (a max-of-two-estimators winner's curse)."""
-    import matplotlib.pyplot as plt
-
-    s = Synth()
-    band, win, gb = (0.5, 2.0), (8.0, 35.0), (0.05, 10.0)
-
-    # (a) Heterogeneous medium: a structural drop localized on the causal side.
-    days = _days(3.0)
-    truth_c = volcano_truth(days)  # the real change the causal branch sees
-    truth_a = 0.1 * truth_c  # the acausal kernel barely samples it
-    ccfs = branch_daily_ccfs(
-        s.t, s.ref, truth_c, truth_a, fs=s.fs, snr=8.0, gen_band=gb, seed=seed
-    )
-    dc, _ = measure_stretching(
-        ccfs, s.ref, s.t, band=band, fs=s.fs, window=win, branch="causal"
-    )
-    da, _ = measure_stretching(
-        ccfs, s.ref, s.t, band=band, fs=s.fs, window=win, branch="acausal"
-    )
-    comb = branch_combines(dc, da)
-
-    # (b) Homogeneous medium (both branches share ONE small drop): the branch
-    # difference is pure measurement noise, so "greatest change" over-reports the
-    # drop, worsening as SNR falls; the mean stays unbiased. Selection bias.
-    ndays_h = 500
-    truth_h = -0.0005  # a small, real -0.05% drop on both branches
-    tc = np.full(ndays_h, truth_h)
-    snrs = np.array([1.0, 1.5, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0])
-    great_list: list[float] = []
-    mean_list: list[float] = []
-    for j, snr in enumerate(snrs):
-        cc = branch_daily_ccfs(
-            s.t,
-            s.ref,
-            tc,
-            tc,
-            fs=s.fs,
-            snr=float(snr),
-            gen_band=gb,
-            seed=seed + 100 + j,
-        )
-        c, _ = measure_stretching(
-            cc, s.ref, s.t, band=band, fs=s.fs, window=win, branch="causal"
-        )
-        a, _ = measure_stretching(
-            cc, s.ref, s.t, band=band, fs=s.fs, window=win, branch="acausal"
-        )
-        cb = branch_combines(c, a)
-        great_list.append(float(np.median(cb["greatest"])))
-        mean_list.append(float(np.median(cb["mean"])))
-    bias_great = np.array(great_list) * PCT
-    bias_mean = np.array(mean_list) * PCT
-
-    fig, (axA, axB) = plt.subplots(1, 2, figsize=(6.9, 3.6))
-    yr = _yrs(days)
-    axA.plot(
-        yr,
-        da * PCT,
-        color=C["landslide"],
-        lw=0.8,
-        alpha=0.8,
-        label="quiet branch (acausal)",
-    )
-    axA.plot(
-        yr,
-        dc * PCT,
-        color=C["volcano"],
-        lw=0.8,
-        alpha=0.9,
-        label="greatest-change branch (causal)",
-    )
-    axA.plot(
-        yr,
-        comb["mean"] * PCT,
-        color=C["bad"],
-        lw=1.4,
-        label="mean of branches (dilutes)",
-    )
-    axA.plot(
-        yr, truth_c * PCT, color=C["truth"], lw=2.2, ls="--", label="truth (structural)"
-    )
-    axA.set(xlabel="time (years)", ylabel="dv/v (%)", title="(a) one-sided change")
-    leg = axA.legend(loc="lower left", fontsize=7.5, frameon=True)
-    leg.get_frame().set(facecolor="white", alpha=0.9, edgecolor="0.7")
-
-    axB.axhline(
-        truth_h * PCT, color=C["truth"], lw=2.0, label="true drop (both branches)"
-    )
-    axB.plot(
-        snrs, bias_mean, "o-", color=C["bad"], lw=1.4, ms=4, label="mean of branches"
-    )
-    axB.plot(
-        snrs,
-        bias_great,
-        "s-",
-        color=C["groundwater"],
-        lw=1.4,
-        ms=4,
-        label="greatest change (biased)",
-    )
-    axB.set(
-        xlabel="SNR",
-        ylabel="median recovered dv/v (%)",
-        xscale="log",
-        title="(b) same change, both branches",
-    )
-    axB.set_xticks(snrs)
-    axB.set_xticklabels([f"{v:g}" for v in snrs])
-    axB.legend(loc="lower right", fontsize=8)
-    fig.tight_layout()
-    return fig
-
-
-FIGURES = {
-    "demo_1_methods": fig_methods,
-    "demo_2_aggregation": fig_aggregation,
-    "demo_3_uncertainty": fig_uncertainty,
-    "demo_14_network_pairs": fig_network_pairs,
-    "demo_4_frequency_depth": fig_frequency_depth,
-    "demo_5_window_band": fig_window_band,
-    "demo_15_window_envelope": fig_window_envelope,
-    "demo_6_stacking": fig_stacking,
-    "demo_7_reference": fig_reference,
-    "demo_8_artifacts": fig_artifacts,
-    "demo_9_multiverse": fig_multiverse,
-    "demo_13_branch_asymmetry": fig_branch_asymmetry,
-}
-
-
-def build_all(outdir: str | Path) -> None:
-    """Render every figure to ``outdir`` as PNG (used by the CLI runner)."""
-    outdir = Path(outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    apply_style()
-    for name, builder in FIGURES.items():
-        fig = builder()
-        path = outdir / f"{name}.png"
-        fig.savefig(path, bbox_inches="tight")
-        print(f"wrote {path}")
-    import matplotlib.pyplot as plt
-
-    plt.close("all")
 
 
 if __name__ == "__main__":

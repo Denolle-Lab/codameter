@@ -37,11 +37,11 @@ difference or invent one that is not there.
 5. **Reproduce**: a short snippet the user can paste:
 
    ```python
-   from codameter import use_cases as uc, golden
+   from codameter import use_cases as uc
    from codameter.deviations import run_pipeline
    key = "volcano"
-   d = golden.generate(golden.MAINSTREAM_BY_USE_CASE[key])
-   dvv, valid = run_pipeline(d["ccfs"], d["t"], d["fs"],
+   # ccfs: your daily cross-correlations [n_days, n_lag] on lag axis t (s), at fs (Hz)
+   dvv, valid = run_pipeline(ccfs, t, fs,
                              uc.recommend(key), eps_max=uc.eps_max(key))
    ```
 

@@ -6,6 +6,92 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## Unreleased
 
+### Changed (breaking)
+
+- **The golden benchmark moved to the private `codameter-testbench` package.**
+  `codameter.golden`, `codameter.private_golden`, `codameter.frugalmind` and
+  `codameter.bench` are removed from codameter, together with the
+  `codameter-bench` and `codameter-private-golden` console scripts, the `aws`
+  extra, `tests/data/golden/`, `integrations/frugalmind/`, `docker/`,
+  `docs/private-golden.md`, `scripts/plot_golden.py`,
+  `quarto/golden-datasets.qmd` and the `golden`, `frugalmind-export` and
+  `bench` pixi tasks. codameter is installed in agent sandboxes where dv/v
+  measurement is benchmarked, and the installed package must not be able to
+  regenerate benchmark answers. Module and function names are unchanged in the
+  new package: replace `from codameter import golden` with
+  `from codameter_testbench import golden` (same for `frugalmind`, `bench`,
+  `private_golden`). The entries below that name these modules now apply to
+  codameter-testbench.
+- **The tutorial truth curves left the installed package.**
+  `synthetic_demo.volcano_truth`, `earthquake_truth`, `landslide_truth` and
+  `groundwater_truth` now live in `examples/tutorial_curves.py` (source
+  checkout only; tests put `examples/` on `sys.path` in `conftest.py`). There
+  is no shim: one would put them back where an agent can import them.
+- The demo figure builders moved out of the package to
+  `examples/demo_figures.py` (`python examples/demo_figures.py
+  survey|deviations|bayes|all`, or `pixi run demo-figs`): all
+  `synthetic_demo.fig_*`, `synthetic_demo.FIGURES` and
+  `synthetic_demo.build_all`; `deviations.build_figs`; `uq_bayes.build_figs`
+  and `uq_bayes._build_bayes` (now `demo_figures.build_bayes`).
+  `python -m codameter.deviations` and `python -m codameter.uq_bayes` no longer
+  write figures.
+- `deviations.oat_effects(truth, ...)` and `deviations.multiverse(truth, ...)`
+  take the ground truth as a required first argument, a callable
+  `truth(days) -> dv/v` (previously hard-wired to the volcano curve).
+  `deviations.fig_deviation_ranking(rows)` and
+  `deviations.fig_multiverse_full(mv)` now require their input.
+
+### Added
+
+- `tests/test_no_benchmark_answers.py`: fails if a benchmark module, a
+  tutorial truth curve or a golden case table creeps back into `src/codameter`.
+
+- `frugalmind.data_geometry`, `validate_config`, `score_config_on_data` and
+  `score_series_on_data`: score an agent's config or dv/v series on any
+  observed dataset (for example one loaded from a file), with a reason for
+  every zero (`unparseable`, `invalid_config`, `no_valid_days`,
+  `pipeline_error: ...`, `wrong_length`, `low_coverage`).
+  `score_param_recommendation_detail` and `score_dvv_series_detail` return
+  the same dicts for the golden cases.
+- `golden.save_observed` / `golden.load_observed`: write and read a
+  truth-free `.npz` of a case's observations, to hand to an agent sandbox
+  instead of the golden directory. Saving refuses data that carries truth.
+- `synthetic_demo.clip_coda_window`, shared by all seven estimators.
+- The `param_recommendation` prompt now states the record geometry: sampling
+  rate, Nyquist frequency, lag range and number of days. `_series_prompt`
+  takes an optional `data_file` and then points the agent at the `.npz` file
+  instead of `golden.observed()`, so a hidden case no longer needs its
+  secret recipes in the agent environment.
+
+### Fixed
+
+- A coda window that runs past the end of the correlation functions no
+  longer crashes MWCS and WCC (a NumPy broadcast error) or DTW and WTDTW (an
+  IndexError). Every estimator now clips the window to the available lags
+  and drops sub-windows that would run off the record. A window with nothing
+  usable left gives NaN for every day. Before, WCS and WTS silently returned
+  0 for every day and stretching returned `-eps_max`.
+- `score_param_recommendation` no longer hides codameter exceptions as a
+  score of 0, and no longer raises on junk such as a list estimator or
+  non-numeric band. An integral float `stack` (`10.0`) is accepted.
+- Prompts no longer synthesize the whole dataset just to count days.
+
+### Changed
+
+- **Scores change for some configs.** Configs that used to crash now run on
+  the clipped window and get a real score. Example on
+  `medium-earthquake_fault-02`: MWCS, band 1-5 Hz, window 10-60 s, stack 7,
+  moving reference went from 0 (crash) to 0.64. A window entirely outside
+  the record is now `invalid_config` (score 0); before, WCS scored 0.72 on
+  such a window because its all-zero output looked like a small dv/v.
+  Recommended configs and the golden manifest are unchanged.
+- **Series coverage rule.** `dvv_series` answers must give a finite value
+  for at least 90 % of the days (`min_coverage`); otherwise the score is 0.
+  Before, a series with only ten finite days was scored on those ten days.
+- `parse_series` no longer scrapes numbers out of prose when there is no
+  JSON array. With a known length it takes the first array of that length,
+  so a band quoted before the answer is skipped. JSON `null` becomes NaN.
+
 ### Changed (BREAKING)
 
 - **dv/v sign convention is now physical everywhere**: a velocity *increase*

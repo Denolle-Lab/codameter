@@ -51,7 +51,7 @@ def test_recommended_config_runs_and_recovers_on_a_matched_synthetic():
     t, ref = make_coda(maxlag_s=sp["maxlag_s"], fs=sp["fs"], band=sp["gen_band"],
                        t_coda_s=sp["t_coda_s"], seed=0)
     days = _days(1.2)
-    from codameter.synthetic_demo import volcano_truth
+    from tutorial_curves import volcano_truth  # examples/, via conftest
     truth = volcano_truth(days)
     ccfs = daily_ccfs(t, [ref], [truth], fs=sp["fs"], snr=8.0,
                       gen_band=sp["gen_band"], seed=3)

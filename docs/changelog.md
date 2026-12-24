@@ -6,6 +6,19 @@ and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.ht
 
 ## Unreleased
 
+### Changed (breaking)
+
+- The golden benchmark (`codameter.golden`, `private_golden`, `frugalmind`,
+  `bench`, the `codameter-bench` and `codameter-private-golden` scripts and
+  `tests/data/golden/`) moved to the private `codameter-testbench` package;
+  only the import prefix changes (`from codameter_testbench import golden`).
+- The tutorial truth curves (`volcano_truth`, `earthquake_truth`,
+  `landslide_truth`, `groundwater_truth`) moved out of the installed package to
+  `examples/tutorial_curves.py`; the demo figure builders moved to
+  `examples/demo_figures.py`. `deviations.oat_effects` and
+  `deviations.multiverse` now take the truth as a required argument. See the
+  repository `CHANGELOG.md` for details.
+
 ### Added
 
 - `codameter data-check` and `assess_data_readiness()` for goal-specific

@@ -8,15 +8,19 @@ practice (wrong estimator, fixed window across bands, moving reference, clock
 error, seasonal late-coda noise) — so every gap between the recovered curve and
 the black truth is an artefact of a decision, not of nature.
 
-The figure builders live in :mod:`codameter.synthetic_demo` so this CLI and the
-Quarto narrative page (`quarto/survey-synthetic-demo.qmd`) share one source of
-truth. Outputs (PNG) land in literature/figs/. Run:
+The figure builders live in ``examples/demo_figures.py`` (outside the installed
+package, with the tutorial truth curves in ``examples/tutorial_curves.py``) so
+this CLI and the Quarto narrative page (`quarto/survey-synthetic-demo.qmd`)
+share one source of truth. Outputs (PNG) land in literature/figs/. Run:
 
     pixi run python literature/synthetic_dvv_demo.py
 """
+import sys
 from pathlib import Path
 
-from codameter.synthetic_demo import build_all
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+
+from demo_figures import build_all  # noqa: E402
 
 if __name__ == "__main__":
     build_all(Path(__file__).resolve().parent / "figs")

@@ -377,29 +377,9 @@ def bayes_dvv_from_ccfs(
 
 
 # ---------------------------------------------------------------------------
-# Figure.
+# Figure. The end-to-end demo run that feeds it (a tutorial truth curve, not
+# installed) and the PNG writer live in ``examples/demo_figures.py bayes``.
 # ---------------------------------------------------------------------------
-def _build_bayes(seed: int = 55, cadence: int = 4):
-    """Run the end-to-end Bayesian demo once and return (res, run)."""
-    from .synthetic_demo import Synth, _days, daily_ccfs, volcano_truth
-
-    s = Synth()
-    days = _days(2.5)
-    truth = volcano_truth(days)
-    ccfs = daily_ccfs(s.t, [s.ref], [truth], fs=s.fs, snr=7.0, seed=seed)
-    return bayes_dvv_from_ccfs(
-        ccfs,
-        s.t,
-        s.fs,
-        truth=truth,
-        days=days,
-        cadence=cadence,
-        n_iter=1200,
-        burn=400,
-        thin=2,
-    )
-
-
 def _fig_bayes(res, run):
     import matplotlib.pyplot as plt
 
@@ -491,31 +471,3 @@ def _fig_bayes(res, run):
     )
     ax2.legend(fontsize=7.5)
     return fig
-
-
-def build_figs(outdir):
-    """Render the Bayesian measurement-model figure to ``outdir`` (PNG)."""
-    from pathlib import Path
-
-    from .synthetic_demo import apply_style
-
-    outdir = Path(outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    apply_style()
-    print("running the Bayesian processing-ensemble inversion ...")
-    res, run = _build_bayes()
-    _fig_bayes(res, run).savefig(outdir / "demo_12_bayes.png", bbox_inches="tight")
-    print(
-        f"wrote {outdir/'demo_12_bayes.png'}  "
-        f"(tau={res.tau:.2e}, s={res.s:.2f}, L={res.corr_length_days:.0f}d, "
-        f"N_eff={res.n_eff:.0f}/{len(run.times_days)})"
-    )
-    import matplotlib.pyplot as plt
-
-    plt.close("all")
-
-
-if __name__ == "__main__":
-    from pathlib import Path
-
-    build_figs(Path(__file__).resolve().parents[2] / "literature" / "figs")

@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 
 from codameter import uq_bayes as B
-from codameter.synthetic_demo import Synth, _days, daily_ccfs, volcano_truth
+from codameter.synthetic_demo import Synth, _days, daily_ccfs
+from tutorial_curves import volcano_truth  # examples/, on sys.path via conftest
 
 
 @pytest.fixture(scope="module")

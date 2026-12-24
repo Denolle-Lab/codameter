@@ -1,6 +1,6 @@
 r"""Deviations from best practice, and the *ultimate multiverse*.
 
-The :mod:`codameter.synthetic_demo` figures each isolate **one** processing
+The synthetic-demo figures (``examples/demo_figures.py``) each isolate **one** processing
 choice. This module does the two things the companion paper's
 Section "The multiverse" needs:
 
@@ -18,10 +18,14 @@ Section "The multiverse" needs:
    (main-effect) sensitivity index — a Sobol/ANOVA decomposition that says, for
    this dataset, which *choice* controls the answer.
 
-Both reuse the real estimators and truth generators in
-:mod:`codameter.synthetic_demo`, so the truth is known exactly and every
-departure is an artefact of a choice, not of nature. The baseline and the
-deviation menus are taken from ``literature/best_practices.md``.
+Both reuse the real estimators in :mod:`codameter.synthetic_demo` and take the
+ground-truth ``dv/v(t)`` as an explicit ``truth`` callable (``days -> dv/v``),
+so the truth is known exactly and every departure is an artefact of a choice,
+not of nature. The ``ERUPT_DAY`` drop metric assumes a drop near year 2, as in
+the tutorial volcano curve (``examples/tutorial_curves.py``, not installed).
+The baseline and the deviation menus are taken from
+``literature/best_practices.md``. The figures are built by
+``examples/demo_figures.py deviations``.
 """
 from __future__ import annotations
 
@@ -42,7 +46,6 @@ from .synthetic_demo import (
     measure_inversion,
     measure_stretching,
     measure_stretching_trailing,
-    volcano_truth,
 )
 
 PCT = 100.0
@@ -271,11 +274,16 @@ def _label(axis, opt):
     return str(opt)
 
 
-def oat_effects(*, years=3.0, snr=7.0, seed=55):
-    """One-at-a-time: flip each axis off best practice, measure the damage."""
+def oat_effects(truth, *, years=3.0, snr=7.0, seed=55):
+    """One-at-a-time: flip each axis off best practice, measure the damage.
+
+    ``truth`` is a callable ``truth(days) -> dv/v`` giving the imposed
+    ground-truth series (required; e.g. ``tutorial_curves.volcano_truth`` from
+    ``examples/``).
+    """
     s = Synth()
     days = _days(years)
-    truth = volcano_truth(days)
+    truth = np.asarray(truth(days), dtype=float)
     ccfs = daily_ccfs(s.t, [s.ref], [truth], fs=s.fs, snr=snr, seed=seed)
 
     rows: list[OATRow] = []
@@ -326,8 +334,11 @@ def _sobol_first_order(labels_per_axis, values):
     return out
 
 
-def multiverse(*, years=2.5, cadence=3, snr=7.0, seed=55, axes=None):
+def multiverse(truth, *, years=2.5, cadence=3, snr=7.0, seed=55, axes=None):
     """Run the full factorial of choices on one dataset; attribute the variance.
+
+    ``truth`` is a callable ``truth(days) -> dv/v`` giving the imposed
+    ground-truth series (required).
 
     ``cadence`` sub-samples the daily CCFs (a moving reference reruns the
     estimator per epoch, so the cadence keeps the factorial tractable). Returns
@@ -337,7 +348,7 @@ def multiverse(*, years=2.5, cadence=3, snr=7.0, seed=55, axes=None):
     axes = axes or MULTIVERSE_AXES
     s = Synth()
     days_full = _days(years)
-    truth_full = volcano_truth(days_full)
+    truth_full = np.asarray(truth(days_full), dtype=float)
     ccfs_full = daily_ccfs(s.t, [s.ref], [truth_full], fs=s.fs, snr=snr, seed=seed)
     idx = np.arange(0, len(days_full), cadence)
     days, truth, ccfs = days_full[idx], truth_full[idx], ccfs_full[idx]
@@ -378,12 +389,13 @@ def multiverse(*, years=2.5, cadence=3, snr=7.0, seed=55, axes=None):
 # ---------------------------------------------------------------------------
 # Figures.
 # ---------------------------------------------------------------------------
-def fig_deviation_ranking(rows=None):
-    """Bar chart: RMS error and recovered-drop error of each deviation vs best."""
+def fig_deviation_ranking(rows):
+    """Bar chart: RMS error and recovered-drop error of each deviation vs best.
+
+    ``rows`` is the first return value of :func:`oat_effects`.
+    """
     import matplotlib.pyplot as plt
 
-    if rows is None:
-        rows, _ = oat_effects()
     base = next(r for r in rows if r.axis == "baseline")
     items = [r for r in rows if r.axis != "baseline" and not r.is_best]
     items += [
@@ -428,12 +440,13 @@ def fig_deviation_ranking(rows=None):
     return fig
 
 
-def fig_multiverse_full(mv=None):
-    """The ultimate multiverse: every pipeline + the variance attribution."""
+def fig_multiverse_full(mv):
+    """The ultimate multiverse: every pipeline + the variance attribution.
+
+    ``mv`` is the dict returned by :func:`multiverse`.
+    """
     import matplotlib.pyplot as plt
 
-    if mv is None:
-        mv = multiverse()
     days, truth, curves = mv["days"], mv["truth"], mv["curves"]
     yrs = days / YEAR_D
     rms = mv["rms"]
@@ -502,35 +515,3 @@ def fig_multiverse_full(mv=None):
     ax[1].legend(fontsize=8.5, frameon=False)
     fig.tight_layout()
     return fig
-
-
-def build_figs(outdir):
-    """Render the deviation + multiverse figures to ``outdir`` (PNG). Slow."""
-    from pathlib import Path
-
-    from .synthetic_demo import apply_style
-
-    outdir = Path(outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    apply_style()
-    print("running one-at-a-time deviation sweep ...")
-    rows, _ = oat_effects()
-    fig_deviation_ranking(rows).savefig(
-        outdir / "demo_10_deviations.png", bbox_inches="tight"
-    )
-    print(f"wrote {outdir/'demo_10_deviations.png'}")
-    print("running the full factorial multiverse (this takes a few minutes) ...")
-    mv = multiverse()
-    fig_multiverse_full(mv).savefig(
-        outdir / "demo_11_multiverse.png", bbox_inches="tight"
-    )
-    print(f"wrote {outdir/'demo_11_multiverse.png'}")
-    import matplotlib.pyplot as plt
-
-    plt.close("all")
-
-
-if __name__ == "__main__":
-    from pathlib import Path
-
-    build_figs(Path(__file__).resolve().parents[2] / "literature" / "figs")

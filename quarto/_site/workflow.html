@@ -238,8 +238,8 @@
         <div class="node t-compute">
           <div class="top"><span class="dot"></span><span class="tag">compute · agent-invoked</span></div>
           <h3>3. Validate live</h3>
-          <p>Run recommended vs naive on a matched golden case; report the RMS cost.</p>
-          <span class="mod">golden.generate · run_pipeline · multiverse</span>
+          <p>Run recommended vs naive on a matched synthetic scenario; report the RMS cost.</p>
+          <span class="mod">use_cases.synth_params · daily_ccfs · run_pipeline · multiverse</span>
         </div>
         <span class="arrow">&rarr;</span>
         <div class="node t-agent">
@@ -262,7 +262,9 @@
     <p class="sub">"Evaluation" is really two pipelines. The left lane scores a <em>pipeline</em> against a
       known truth (the regression oracle). The right lane scores an <em>agent</em> against that same oracle
       (the FrugalMind benchmark). They share their scoring core, so an agent is judged by the same code that
-      guards the pipeline.</p>
+      guards the pipeline. Both lanes live in the private <span class="mono">codameter-testbench</span>
+      package (<span class="mono">codameter_testbench.golden / bench / frugalmind</span>), never in the
+      public codameter install that agents work with.</p>
     <div class="lanes">
 
       <div class="lane">
@@ -427,7 +429,7 @@
   </section>
 
   <footer>
-    Node type is encoded in color and label. Module names are the real codameter / frugalmind entry points.
+    Node type is encoded in color and label. Module names are the real codameter / codameter-testbench entry points.
     Scoring is deterministic end to end; agents supply choices and prose, never the numbers.
   </footer>
 </div>

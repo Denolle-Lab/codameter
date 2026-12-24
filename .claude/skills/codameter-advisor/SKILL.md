@@ -13,11 +13,11 @@ description: >
   literature survey (codameter.use_cases), then proves the recommendation by
   running the real synthetic engine live, quantifying the bias and error-bar cost
   of the recommended versus the user's current choices on a matched synthetic
-  with known ground truth (codameter.golden + codameter.deviations). It never
-  invents parameters from memory; every recommendation is grounded in
-  literature/best_practices.md and validated numerically. Also use it to add or
-  regenerate golden synthetic datasets. Do not use it to review a manuscript
-  (that is pre-submission-reviewer).
+  with known ground truth (codameter.synthetic_demo + codameter.deviations and
+  the tutorial curves in examples/tutorial_curves.py). It never invents
+  parameters from memory; every recommendation is grounded in
+  literature/best_practices.md and validated numerically. Do not use it to
+  review a manuscript (that is pre-submission-reviewer).
 ---
 
 # codameter Advisor: Orchestrator
@@ -68,8 +68,8 @@ Read `references/parameter_map.md` and confirm the use-case keys by running:
 pixi run python -c "from codameter import use_cases as uc; print(list(uc.USE_CASES))"
 ```
 
-If the user asked to build or regenerate golden datasets rather than get a
-recommendation, skip to **Golden datasets** (bottom) and stop.
+If the user asked to build or regenerate golden datasets, stop: they live in the
+private codameter-testbench package (see **Golden datasets**, bottom).
 
 ## STEP 1: ELICIT THE USE CASE
 
@@ -97,15 +97,16 @@ matter most for this use case.
 
 ## STEP 3: VALIDATE LIVE
 
-Follow `references/validation_loop.md`. Synthesize a matched scenario (reuse a
-golden case when the application maps to one, else `codameter.golden.generate`),
-then run `codameter.deviations.run_pipeline` for the recommended config and for
+Follow `references/validation_loop.md`. Synthesize a matched scenario from
+`codameter.use_cases.synth_params`, `codameter.synthetic_demo.daily_ccfs` and a
+tutorial truth curve from `examples/tutorial_curves.py`, then run `codameter.deviations.run_pipeline` for the recommended config and for
 the user's current or a deliberately naive config. Report:
 
 - the RMS error against the known truth for each config,
 - the difference in the recovered signal (for a transient, the recovered drop),
 - for the volcano-style factorial, the first-order variance attribution from
-  `codameter.deviations.multiverse` (which choice controls the answer),
+  `codameter.deviations.multiverse(volcano_truth, ...)` (which choice controls
+  the answer),
 - optionally the marginal measurement covariance `C_d` from
   `codameter.uq_bayes.bayes_dvv_from_ccfs`.
 
@@ -123,12 +124,12 @@ caveat that matters most for this use case (the `key_rule`).
 
 ## GOLDEN DATASETS
 
-See `references/golden_datasets.md`. The corpus lives in
-`tests/data/golden/manifest.json` (recipes plus expected metrics); arrays are
-regenerated from seeds on demand and cached under `tests/data/golden/cache/`
-(gitignored). To add a case, append a recipe to `codameter.golden.CASES`, then
-run `pixi run golden` to refresh the manifest, and `pixi run -e test pytest
-tests/test_golden.py` to lock it in. Never commit the `.npz` cache.
+The golden benchmark (seeded cases, manifest, hidden corpus, FrugalMind export,
+`codameter-bench`) moved out of codameter to the private `codameter-testbench`
+package, because codameter is installed in agent sandboxes where dv/v
+measurement is benchmarked. This advisor does not use or regenerate golden
+cases. Point a maintainer who needs them to codameter-testbench
+(`from codameter_testbench import golden`).
 
 ---
 

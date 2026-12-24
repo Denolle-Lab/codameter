@@ -6,6 +6,9 @@ recovery (truth → fit) without external data dependencies.
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -25,6 +28,12 @@ from codameter.config import (
 from codameter.forward.damage import snieder_healing
 from codameter.forward.poroelastic import baseflow_recharge_response
 from codameter.forward.thermoelastic import thermoelastic_dvv
+
+# The tutorial ground-truth curves (examples/tutorial_curves.py) are not part of
+# the installed package; put examples/ on sys.path so tests can import them.
+_EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+if str(_EXAMPLES) not in sys.path:
+    sys.path.insert(0, str(_EXAMPLES))
 
 # ---------------------------------------------------------------------------
 # Constants used by multiple fixtures

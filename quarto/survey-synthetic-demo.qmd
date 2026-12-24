@@ -33,15 +33,22 @@ underneath (`make_coda`, and a frequency-dependent-absorption variant
 `make_freqdep_coda`), a homogeneous velocity
 change applied by stretching the coda (`impose_dvv`), daily noisy CCFs
 (`daily_ccfs`), artefact injectors (`add_clock_drift`,
-`add_seasonal_late_noise`), and the estimators below. A noiseless self-check
+`add_seasonal_late_noise`), and the estimators below. The figure builders and
+the tutorial truth curves live outside the installed package, in
+[`examples/demo_figures.py`](https://github.com/Denolle-Lab/codameter/blob/master/examples/demo_figures.py)
+and `examples/tutorial_curves.py`. A noiseless self-check
 confirms recovery to $\sim\!10^{-6}$.
 
 ```{python}
 #| code-fold: true
 #| code-summary: "Set up — imports, style, self-check, and the coda waveform"
+import sys
 import numpy as np
 import matplotlib.pyplot as plt
 from codameter import synthetic_demo as sd
+
+sys.path.insert(0, "../examples")   # figure builders + tutorial truth curves (not installed)
+import demo_figures as figs
 
 sd.apply_style()
 s = sd.Synth()
@@ -90,7 +97,7 @@ the signal leaves the small-amplitude regime.
 
 ```{python}
 #| code-fold: true
-sd.fig_methods();
+figs.fig_methods();
 ```
 
 ---
@@ -118,7 +125,7 @@ different recipes are simply not comparable.
 
 ```{python}
 #| code-fold: true
-sd.fig_aggregation();
+figs.fig_aggregation();
 ```
 
 ---
@@ -144,7 +151,7 @@ studies unless the aggregation and the SE-vs-SD convention are both stated.
 
 ```{python}
 #| code-fold: true
-sd.fig_uncertainty();
+figs.fig_uncertainty();
 ```
 
 ---
@@ -159,7 +166,7 @@ the deep trend. **The band is not a free knob — it chooses what you measure**
 
 ```{python}
 #| code-fold: true
-sd.fig_frequency_depth();
+figs.fig_frequency_depth();
 ```
 
 ---
@@ -176,7 +183,7 @@ fixed number of mean-free-times, not copied across bands.
 
 ```{python}
 #| code-fold: true
-sd.fig_window_band();
+figs.fig_window_band();
 ```
 
 ---
@@ -190,7 +197,7 @@ delays the step** — the resolution/precision trade-off behind stacking choices
 
 ```{python}
 #| code-fold: true
-sd.fig_stacking();
+figs.fig_stacking();
 ```
 
 ---
@@ -206,7 +213,7 @@ any single reference *and* trend-preserving.
 
 ```{python}
 #| code-fold: true
-sd.fig_reference();
+figs.fig_reference();
 ```
 
 ---
@@ -227,7 +234,7 @@ artefacts inject **spurious** $\delta v/v$:
 
 ```{python}
 #| code-fold: true
-sd.fig_artifacts();
+figs.fig_artifacts();
 ```
 
 ---
@@ -244,7 +251,7 @@ samples and marginalizes.
 
 ```{python}
 #| code-fold: true
-sd.fig_multiverse();
+figs.fig_multiverse();
 ```
 
 ---

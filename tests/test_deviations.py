@@ -12,8 +12,8 @@ from codameter.synthetic_demo import (
     bandpass,
     daily_ccfs,
     measure_stretching,
-    volcano_truth,
 )
+from tutorial_curves import volcano_truth  # examples/, on sys.path via conftest
 
 
 @pytest.fixture(scope="module")
@@ -44,7 +44,7 @@ def test_moving_reference_is_worse_than_fixed(small_dataset):
 
 
 def test_oat_returns_baseline_and_deviations():
-    rows, ctx = D.oat_effects(years=1.2, snr=8.0)
+    rows, ctx = D.oat_effects(volcano_truth, years=1.2, snr=8.0)
     assert any(r.axis == "baseline" for r in rows)
     # Every deviation axis appears.
     axes = {r.axis for r in rows}
@@ -54,13 +54,21 @@ def test_oat_returns_baseline_and_deviations():
 
 
 def test_multiverse_sobol_sums_sensible():
-    mv = D.multiverse(years=1.2, cadence=6)
+    mv = D.multiverse(volcano_truth, years=1.2, cadence=6)
     assert mv["curves"].shape[0] == mv["n_pipelines"]
     # First-order indices are fractions in [0, 1].
     for v in mv["sobol_rms"].values():
         assert -1e-9 <= v <= 1.0 + 1e-9
     # The pipeline spread is non-trivial (the whole point).
     assert np.nanstd(mv["rms"]) > 0
+
+
+def test_truth_is_required():
+    # No packaged default truth curve: callers must pass one explicitly.
+    with pytest.raises(TypeError):
+        D.oat_effects(years=1.2)
+    with pytest.raises(TypeError):
+        D.multiverse(years=1.2)
 
 
 class TestReturnCC:
